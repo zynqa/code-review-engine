@@ -2,13 +2,33 @@
 <ruleset name="Magento">
   <description>Zynqa PHPCS standard for Magento 2 projects and modules: the Magento coding standard plus Zynqa architecture rules.</description>
 
-  <rule ref="Magento2" />
-  <rule ref="Zynqa.Files.StrictTypesDeclaration" />
-  <rule ref="Zynqa.Helpers.StatelessHelper" />
-  <rule ref="Zynqa.Controllers.AdminhtmlController" />
-  <rule ref="Zynqa.Files.ForbiddenGlobalAccess" />
-  <rule ref="Zynqa.Files.ForbiddenRuntimeFunctions" />
-  <rule ref="Zynqa.Files.InstallSchemaUsage" />
-  <rule ref="Zynqa.Files.ObjectManagerUsage" />
-  <rule ref="Zynqa.Templates.NoInlinePresentation" />
+  <rule ref="Magento2">
+    <!--
+      Native property, parameter, and return types make these docblock rules redundant on PHP 8.2+,
+      and they fail otherwise-correct Magento code. Commented-out code stays enabled.
+    -->
+    <exclude name="Magento2.Commenting.ClassAndInterfacePHPDocFormatting"/>
+    <exclude name="Magento2.Commenting.ClassPropertyPHPDocFormatting"/>
+    <exclude name="Magento2.Commenting.ConstantsPHPDocFormatting"/>
+    <exclude name="Squiz.Commenting.DocCommentAlignment"/>
+    <exclude name="Magento2.Annotation"/>
+    <!-- 120-character warnings dominate changed-line reports and are formatting, not defects. -->
+    <exclude name="Generic.Files.LineLength"/>
+  </rule>
+
+  <!--
+    Placed after Magento2 so it replaces that standard's 8.1-8.2 range.
+    The workflow also passes the caller's php-version at runtime.
+    8.2 is the default analysis runtime.
+  -->
+  <config name="testVersion" value="8.2"/>
+
+  <rule ref="Zynqa.Files.StrictTypesDeclaration"/>
+  <rule ref="Zynqa.Helpers.StatelessHelper"/>
+  <rule ref="Zynqa.Controllers.AdminhtmlController"/>
+  <!-- Superglobals and the global keyword are already errors in Magento2. Laravel keeps ForbiddenGlobalAccess. -->
+  <rule ref="Zynqa.Files.ForbiddenRuntimeFunctions"/>
+  <rule ref="Zynqa.Files.InstallSchemaUsage"/>
+  <rule ref="Zynqa.Files.ObjectManagerUsage"/>
+  <rule ref="Zynqa.Templates.NoInlinePresentation"/>
 </ruleset>

@@ -42,10 +42,18 @@ This check is usually enabled for Magento application repos and disabled for sta
 
 Runs only against files changed in the PR, not the whole repository.
 
-Tools:
-- `PHP_CodeSniffer`
-- `PHPStan`
-- `PHPMD`
+Tools, installed by the workflow when the project does not already vendor them:
+
+| Tool | Constraint | Notes |
+|---|---|---|
+| PHP_CodeSniffer | `^3.13.6` | 4.x cannot load Magento Coding Standard 42 |
+| Magento Coding Standard | `^42` | Magento stack only. Includes PSR-12 rules used by Magento |
+| PHPStan | `^2.4` | Level 6 for Magento. Laravel uses the project's own config |
+| bitexpert/phpstan-magento | `^0.45` | Included only when `vendor/magento/framework` is installed |
+| PHPMD | `^3.0` | Curated rules in `config/phpmd.xml`. A vendored PHPMD 2 binary still runs, via `config/phpmd2.xml` |
+| Laravel Pint | `^1.30` | Laravel stack fallback when the project has no Pint. PHP 8.2 resolves the newest 8.2-compatible release; PHP 8.3+ gets the current 1.x |
+
+The default analysis PHP stays `8.2` so existing callers are unchanged. Magento 2.4.8 can pass `8.3` or `8.4`. Magento 2.4.9 needs `8.3` or newer. Node.js for the reviewer is 26.
 
 Outputs:
 - GitHub file and line annotations
@@ -53,14 +61,15 @@ Outputs:
 - sticky PR summary comment with counts by tool
 
 Custom PHPCS rules in the engine currently include:
-- required `declare(strict_types=1);`
-- stateless Magento helpers
-- forbidden superglobals and `global`
-- forbidden runtime/debug functions such as `eval`, `die`, `var_dump`, `print_r`, `error_log`
-- direct `ObjectManager` usage
-- deprecated `Setup/InstallSchema.php`
-- admin controller inheritance and `ADMIN_RESOURCE`
-- inline presentation patterns in `.phtml`
+- required `declare(strict_types=1);` on PHP files, skipping `registration.php`, generated `app/etc/config.php` and `app/etc/env.php`, and Blade templates
+- stateless Magento helpers, including constructor-promoted properties, but not method parameters, property-hook parameters, or files under `Test` / `Tests`
+- forbidden runtime/debug functions such as `eval`, `die`, `var_dump`, `print_r`, `error_log`, including fully qualified calls
+- direct `ObjectManager` usage, including `ObjectManager::getInstance()` after a `use` import. Tests are excluded
+- deprecated `Setup/InstallSchema.php`, `InstallData.php`, `UpgradeSchema.php`, and `UpgradeData.php`
+- admin controllers under `Controller/Adminhtml`: extend the backend action or a subclass, and declare `ADMIN_RESOURCE` when extending `Magento\Backend\App\Action` directly. Child controllers may inherit the constant. Tests are excluded
+- inline `<script>`, `<style>`, style attributes, and DOM event handlers in `.phtml`. `text/x-magento-init` and `text/x-magento-template` are allowed. Email templates may use inline styles
+
+On the Magento stack, superglobals are left to Magento Coding Standard, which already reports them. The Laravel standard keeps the engine's superglobal sniff and adds `dd()`, `dump()`, and `ray()`. Docblock-format and 120-character line-length rules from the Magento standard are not failed, because they duplicate native types and dominate changed-line reports. PHPMD no longer runs its naming, controversial, or static-access rules, or unused formal parameters.
 
 ### Claude AI review
 
@@ -225,6 +234,9 @@ code-review-engine/
 Run commands from the repository root unless noted otherwise.
 
 - `cd actions/claude-reviewer && npm ci`
+- `cd actions/claude-reviewer && npm test`
 - `cd actions/claude-reviewer && npm start`
 - `node actions/claude-reviewer/src/index.js`
+- `PHPCS_BIN=phpcs php phpcs/tests/run-sniff-tests.php` (PHP 8.4 so property-hook fixtures run)
+- `RUN_TOOL_SMOKE=1 bash phpcs/tests/run-sniff-tests.sh` when PHPStan and PHPMD are on `PATH`
 - `git diff -- .github/workflows/review.yml actions/claude-reviewer/src`

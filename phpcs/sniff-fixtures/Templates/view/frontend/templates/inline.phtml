@@ -1,0 +1,6 @@
+<?php // sniff-fixture ?>
+<script type="text/javascript">alert(1)</script> <!-- expect: Zynqa.Templates.NoInlinePresentation.InlinePresentation -->
+<?php ?>
+<style>.box{color:red}</style> <!-- expect: Zynqa.Templates.NoInlinePresentation.InlinePresentation -->
+<?php ?>
+<div style="color: red" onclick="track()">x</div> <!-- expect: Zynqa.Templates.NoInlinePresentation.InlinePresentation expect: Zynqa.Templates.NoInlinePresentation.InlinePresentation -->

@@ -25,6 +25,8 @@ function normalizePath(filePath) {
 
 function decodeXml(text) {
   return text
+    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
@@ -443,7 +445,16 @@ async function main() {
   setOutput('inline_comments_posted', inlineCommentsPosted);
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  decodeXml,
+  parsePhpcs,
+  parsePhpstan,
+  parsePhpmd,
+};

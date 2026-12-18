@@ -123,16 +123,16 @@ jobs:
 
     steps:
       - name: Checkout review engine
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: zynqa/code-review-engine
           ref: main
           path: .code-review-engine
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
 
       - name: Validate PR conventions
         env:
@@ -158,19 +158,19 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Checkout review engine
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: zynqa/code-review-engine
           ref: main
           path: .code-review-engine
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
 
       - name: Validate module registration
         env:
@@ -192,16 +192,16 @@ jobs:
 
     steps:
       - name: Checkout review engine
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: zynqa/code-review-engine
           ref: main
           path: .code-review-engine
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
 
       - name: Validate content policy
         env:
@@ -226,11 +226,11 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Collect changed files
         id: changed-files
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           github-token: ${{ github.token }}
           script: |
@@ -295,7 +295,7 @@ jobs:
 
       - name: Checkout review engine
         if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0'
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: zynqa/code-review-engine
           ref: main
@@ -312,16 +312,24 @@ jobs:
         if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0'
         run: |
           composer global config audit.block-insecure false
+          # Magento Coding Standard 42 registers itself through this installer. Composer 2 blocks it
+          # unless the root config allows it, and the install then fails before PHPCS can run.
+          composer global config allow-plugins.dealerdirect/phpcodesniffer-composer-installer true
+          composer global config allow-plugins.phpstan/extension-installer true
 
-          # The Magento coding standard is only meaningful for the magento stack, and it is a
-          # heavy dependency, so Laravel repos do not pull it.
+          # PHP_CodeSniffer 4 cannot load Magento Coding Standard 42 (custom tokenizers and a
+          # phpcs ^3.13 constraint). PHPMD 3 and PHPStan 2 match current Magento 2.4.7-2.4.9 and
+          # PHP 8.2-8.5. A project that vendors an older binary is still preferred below.
           packages=( \
-            "squizlabs/php_codesniffer:^3.7" \
-            "phpstan/phpstan:^1.10" \
-            "phpmd/phpmd:^2.14" \
+            "squizlabs/php_codesniffer:^3.13.6" \
+            "phpstan/phpstan:^2.4" \
+            "phpmd/phpmd:^3.0" \
           )
           if [ "${{ inputs.stack }}" = "magento" ]; then
-            packages+=("magento/magento-coding-standard:^26")
+            packages+=( \
+              "magento/magento-coding-standard:^42" \
+              "bitexpert/phpstan-magento:^0.45" \
+            )
           fi
 
           composer global require "${packages[@]}" --no-interaction --no-progress
@@ -365,16 +373,20 @@ jobs:
       - name: Register PHPCS standards
         if: steps.changed-files.outputs.phpcs_count != '0'
         run: |
-          COMPOSER_HOME="$(composer global config home)"
-          paths="${GITHUB_WORKSPACE}/.code-review-engine/phpcs"
-
-          # Only the magento stack installs (and can therefore register) these.
-          if [ "${{ inputs.stack }}" = "magento" ]; then
-            paths="${COMPOSER_HOME}/vendor/magento/magento-coding-standard,${COMPOSER_HOME}/vendor/phpcompatibility/php-compatibility,${paths}"
+          engine="${GITHUB_WORKSPACE}/.code-review-engine/phpcs"
+          # The coding-standard installer already registered Magento2, its PHPCompatibility fork,
+          # and PHPCSUtils. Replacing installed_paths would drop those and break --standard=Magento.
+          existing="$(phpcs --config-show installed_paths 2>/dev/null | sed -n 's/^installed_paths: //p' || true)"
+          if [ -n "$existing" ]; then
+            phpcs --config-set installed_paths "${existing},${engine}"
+          else
+            phpcs --config-set installed_paths "$engine"
           fi
-
-          phpcs --config-set installed_paths "$paths"
           phpcs -i
+          if [ "${{ inputs.stack }}" = "magento" ] && ! phpcs -i | grep -q 'Magento2'; then
+            echo "Magento2 coding standard was not registered."
+            exit 1
+          fi
 
       - name: PHP_CodeSniffer
         id: phpcs
@@ -391,6 +403,7 @@ jobs:
 
           phpcs --standard="$standard" \
                 --extensions="$extensions" \
+                --runtime-set testVersion "${{ inputs.php-version }}" \
                 --report=json \
                 --report-file=phpcs-report.json \
                 ${{ steps.changed-files.outputs.phpcs_paths }}
@@ -408,7 +421,7 @@ jobs:
           # that have not added it yet.
           PINT_BIN="vendor/bin/pint"
           if [ ! -x "$PINT_BIN" ]; then
-            composer global require "laravel/pint:^1.13" --no-interaction --no-progress
+            composer global require "laravel/pint:^1.30" --no-interaction --no-progress
             PINT_BIN="pint"
           fi
 
@@ -430,11 +443,11 @@ jobs:
           # Laravel repos are analysed on their own terms: a project that has tuned its level
           # or installed Larastan gets its own config instead of a hardcoded level.
           #
-          # Magento keeps --level=6 unconditionally. PHPStan already auto-discovers a root
-          # phpstan.neon.dist, and consumers rely on --level=6 overriding the level in it —
-          # datapowertools ships one purely to silence autoloader cascades, because this
-          # workflow does not install a full Magento dependency graph. Passing
-          # --configuration there would drop the override and change what those repos report.
+          # Magento keeps --level=6 even when a generated config includes the project file.
+          # PHPStan auto-discovers phpstan.neon.dist, and consumers rely on that CLI level
+          # overriding the level in it. datapowertools ships one purely to silence autoloader
+          # cascades, because this workflow often cannot install a full Magento graph.
+          # bitexpert/phpstan-magento is added only when vendor/magento/framework is present.
           level_args=(--level=6)
           analysis_paths="${{ steps.changed-files.outputs.php_paths }}"
 
@@ -453,6 +466,30 @@ jobs:
                 break
               fi
             done
+          elif [ -f vendor/magento/framework/composer.json ]; then
+            extension="$(composer global config home)/vendor/bitexpert/phpstan-magento/extension.neon"
+            if [ -f "$extension" ]; then
+              generated="${RUNNER_TEMP:-/tmp}/zynqa-phpstan.neon"
+              {
+                echo "includes:"
+                project_config=""
+                for config in phpstan.neon phpstan.neon.dist phpstan.dist.neon; do
+                  if [ -f "$config" ]; then
+                    project_config="$config"
+                    echo "    - $config"
+                    break
+                  fi
+                done
+                # A project that already includes the extension must not load it twice.
+                if [ -z "$project_config" ] || ! grep -q 'bitexpert/phpstan-magento' "$project_config"; then
+                  echo "    - $extension"
+                fi
+              } > "$generated"
+              # --level=6 still overrides a level inside the included project config.
+              # Repositories such as datapowertools rely on that override.
+              level_args=(--configuration="$generated" --level=6)
+              echo "Using bitexpert/phpstan-magento because vendor/magento/framework is installed"
+            fi
           fi
 
           "$PHPSTAN_BIN" analyse \
@@ -477,18 +514,30 @@ jobs:
             PHPMD_BIN="vendor/bin/phpmd"
           fi
 
-          "$PHPMD_BIN" "${{ steps.changed-files.outputs.php_paths_csv }}" xml \
-            cleancode,codesize,controversial,design,naming,unusedcode \
-            --reportfile phpmd-report.xml
+          # PHPMD 3 changed the CLI and the threshold property names. A repository that
+          # vendors PHPMD 2 keeps working through config/phpmd2.xml. The rules themselves
+          # are the high-signal set: no naming, controversial, static-access, or unused
+          # formal parameters, which are noise on Magento plugins and models.
+          version="$("$PHPMD_BIN" --version 2>&1 || true)"
+          if printf '%s' "$version" | grep -Eq 'PHPMD 3| 3\.'; then
+            "$PHPMD_BIN" analyze --no-progress --format=xml \
+              --reportfile-xml=phpmd-report.xml \
+              --ruleset="${GITHUB_WORKSPACE}/.code-review-engine/config/phpmd.xml" \
+              ${{ steps.changed-files.outputs.php_paths }}
+          else
+            "$PHPMD_BIN" "${{ steps.changed-files.outputs.php_paths_csv }}" xml \
+              "${GITHUB_WORKSPACE}/.code-review-engine/config/phpmd2.xml" \
+              --reportfile phpmd-report.xml
+          fi
           exit_code=$?
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           exit 0
 
       - name: Setup Node.js
         if: always() && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0')
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
 
       - name: Publish static-analysis findings
         id: static-report
@@ -566,21 +615,21 @@ jobs:
           fi
 
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Checkout review engine
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: zynqa/code-review-engine
           ref: main
           path: .code-review-engine
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
 
       - name: Install reviewer dependencies
         working-directory: .code-review-engine/actions/claude-reviewer
@@ -624,7 +673,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
@@ -684,13 +733,13 @@ jobs:
     steps:
       - name: Mint GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.AUTOMERGE_APP_ID }}
           private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
 
       - name: Checkout review engine
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           # Same commit as this workflow file. Checking out main would run a
           # different gate script than the workflow that called it.
@@ -699,7 +748,7 @@ jobs:
           path: .code-review-engine
 
       - name: Enable auto-merge
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         env:
           SKIP_UPDATE_BRANCH_BASES: ${{ inputs.skip-update-branch-bases }}
           ENABLE_AUTO_APPROVAL: ${{ inputs.enable-auto-approval }}
