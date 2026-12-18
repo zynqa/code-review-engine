@@ -6,6 +6,7 @@ on:
       - 'actions/claude-reviewer/**'
       - '.github/workflows/review.yml'
       - '.github/workflows/reviewer-unit-tests.yml'
+      - 'phpcs/**'
 
 jobs:
   unit-tests:
@@ -30,3 +31,27 @@ jobs:
       - name: Run unit tests
         working-directory: actions/claude-reviewer
         run: npm test
+
+  sniff-tests:
+    name: PHPCS Sniff Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          tools: phpcs
+
+      - name: Install Magento coding standard
+        run: |
+          composer global require --no-interaction --no-progress magento/magento-coding-standard
+          phpcs --config-set installed_paths "$(composer global config home)/vendor/magento/magento-coding-standard,$(composer global config home)/vendor/phpcompatibility/php-compatibility"
+
+      - name: Run sniff tests
+        run: bash phpcs/tests/run-sniff-tests.sh
