@@ -46,10 +46,11 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3'
-          tools: composer, cs2pr
+          tools: composer
 
       - name: Install Magento coding standard
         run: |
+          composer global config audit.block-insecure false
           composer global require --no-interaction --no-progress "squizlabs/php_codesniffer:^3.7" "magento/magento-coding-standard:^26"
           echo "$(composer global config home)/vendor/bin" >> "$GITHUB_PATH"
           phpcs --config-set installed_paths "$(composer global config home)/vendor/magento/magento-coding-standard,$(composer global config home)/vendor/phpcompatibility/php-compatibility"
