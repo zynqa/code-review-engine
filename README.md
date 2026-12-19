@@ -42,6 +42,8 @@ This check is usually enabled for Magento application repos and disabled for sta
 
 Runs only against files changed in the PR, not the whole repository. Findings on unchanged lines, and PHPStan findings in untouched files that a project config still scans, are ignored. A PHPCS, PHPStan, or PHPMD run that exits non-zero with no parsed findings still fails the check, because that usually means the tool crashed. Changed paths are written as NUL-separated lists and passed as separate arguments, so spaces and shell metacharacters in filenames cannot change the command.
 
+Standalone Magento module repositories (`composer.json` type `magento2-module` and no `app/etc/config.php`) run PHPCS and PHPMD on changed files. PHPStan and the project Composer install stay skipped there, because those repositories do not install a full Magento dependency graph.
+
 Composer downloads are cached with `actions/cache` using the OS, PHP version, stack, and `composer.lock` hash. A missing lockfile still restores the nearest cache for that OS and PHP version.
 
 When `composer.lock` is added or modified and the file is present, the job runs `composer audit --locked --abandoned=report --format=json`. Security advisories are reported on `composer.lock` and fail the check. Abandoned packages are listed in the summary and do not fail the check. If Composer does not return JSON, including when the advisory service is unreachable, the summary says the audit did not run and the check does not fail for that reason.
@@ -54,9 +56,9 @@ Tools, installed by the workflow when the project does not already vendor them:
 |---|---|---|
 | PHP_CodeSniffer | `^3.13.6` | 4.x cannot load Magento Coding Standard 42 |
 | Magento Coding Standard | `^42` | Magento stack only. Includes PSR-12 rules used by Magento |
-| PHPStan | `^2.4` | Level 6 for Magento. Laravel uses the project's own config |
+| PHPStan | `^2.4` | Level 6 for Magento. Laravel uses the project's own config. Skipped on standalone Magento module repositories |
 | bitexpert/phpstan-magento | `^0.45` | Included only when `vendor/magento/framework` is installed |
-| PHPMD | `^3.0` | Curated rules in `config/phpmd.xml`. A vendored PHPMD 2 binary still runs, via `config/phpmd2.xml` |
+| PHPMD | `^3.0` | Curated rules in `config/phpmd.xml`. A vendored PHPMD 2 binary still runs, via `config/phpmd2.xml`. Runs on Magento application and standalone module repositories |
 | Laravel Pint | `^1.30` | Laravel stack fallback when the project has no Pint. PHP 8.2 resolves the newest 8.2-compatible release; PHP 8.3+ gets the current 1.x |
 
 The default analysis PHP stays `8.2` so existing callers are unchanged. Magento 2.4.8 can pass `8.3` or `8.4`. Magento 2.4.9 needs `8.3` or newer. Node.js for the reviewer is 26.
@@ -212,6 +214,8 @@ with:
 ```
 
 ### Standalone Magento module repository
+
+These repositories run PHPCS and PHPMD. PHPStan is skipped because the workflow does not install a full Magento dependency graph.
 
 Typical settings:
 

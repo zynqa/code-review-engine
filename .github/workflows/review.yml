@@ -275,10 +275,7 @@ jobs:
                 basename !== 'deploy.php' &&
                 basename !== 'deployer.php';
             };
-            const phpFiles = isStandaloneModuleRepo
-              ? []
-              : phpcsFiles
-              .filter(isRuntimeAnalysisTarget);
+            const phpFiles = phpcsFiles.filter(isRuntimeAnalysisTarget);
 
             const composerLockChanged = files.some((file) =>
               file.filename === 'composer.lock' && eligibleStatuses.has(file.status)
@@ -300,9 +297,10 @@ jobs:
             core.setOutput('composer_lock_changed', composerLockChanged ? 'true' : 'false');
 
             console.log(`PHPCS targets: ${phpcsFiles.length}`);
-            console.log(`PHPStan/PHPMD targets: ${phpFiles.length}`);
+            console.log(`PHPMD targets: ${phpFiles.length}`);
+            console.log(`PHPStan targets: ${isStandaloneModuleRepo ? 0 : phpFiles.length}`);
             if (isStandaloneModuleRepo) {
-              console.log('Detected standalone Magento module repository. PHPStan and PHPMD are skipped because the workflow does not install a full Magento dependency graph for these repos.');
+              console.log('Detected standalone Magento module repository. PHPStan is skipped because the workflow does not install a full Magento dependency graph for these repos. PHPCS and PHPMD still run.');
             }
 
       - name: Checkout review engine
@@ -469,7 +467,7 @@ jobs:
 
       - name: PHPStan
         id: phpstan
-        if: steps.changed-files.outputs.php_count != '0'
+        if: steps.changed-files.outputs.php_count != '0' && steps.changed-files.outputs.is_standalone_module_repo != 'true'
         run: |
           set +e
           PHPSTAN_BIN="phpstan"
