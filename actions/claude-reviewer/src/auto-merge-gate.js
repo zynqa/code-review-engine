@@ -7,6 +7,11 @@
 // Every decision below reloads the pull request from the GitHub API.
 
 const DEFAULT_BLOCKING_LABELS = ['do not merge', 'do-not-merge', 'wip'];
+const AUTO_APPROVAL_BODY = 'Automatically approved after all configured review-engine checks passed.';
+const DEFAULT_AUTO_APPROVER_LOGINS = ['github-actions[bot]', 'zynqa-reviewer[bot]'];
+const MEANINGFUL_REVIEW_STATES = new Set(['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED']);
+const REVIEW_PAGE_SIZE = 100;
+const MAX_REVIEW_PAGES = 100;
 
 function parseBlockingLabels(value) {
   const parsed = String(value ?? '')
@@ -175,6 +180,142 @@ function defaultSleep(ms) {
   });
 }
 
+function reviewLogin(review) {
+  return review && review.user && typeof review.user.login === 'string'
+    ? review.user.login
+    : '';
+}
+
+function normalizeBotLogin(value) {
+  const login = String(value ?? '').trim();
+  if (!login) {
+    return '';
+  }
+
+  return login.endsWith('[bot]') ? login : `${login}[bot]`;
+}
+
+function configuredApproverLogins(env = process.env) {
+  const logins = new Set(DEFAULT_AUTO_APPROVER_LOGINS);
+  const configured = [
+    env.AUTO_APPROVER_LOGIN,
+    env.GITHUB_APP_SLUG,
+  ];
+
+  for (const value of configured) {
+    const login = String(value ?? '').trim();
+    if (!login) {
+      continue;
+    }
+
+    logins.add(login);
+    logins.add(normalizeBotLogin(login));
+  }
+
+  return logins;
+}
+
+function isAutoApproverReview(review, approverLogins) {
+  const login = reviewLogin(review);
+  if (!login) {
+    return false;
+  }
+
+  if (approverLogins.has(login)) {
+    return true;
+  }
+
+  return login.endsWith('[bot]')
+    && String(review.body ?? '').trim() === AUTO_APPROVAL_BODY;
+}
+
+function reviewAppliesToHead(review, headSha) {
+  if (!headSha) {
+    return false;
+  }
+
+  return Boolean(review && review.commit_id === headSha);
+}
+
+/**
+ * Latest APPROVED / CHANGES_REQUESTED / DISMISSED state per author on `headSha`.
+ * COMMENTED reviews are ignored so a later bot comment cannot hide an approval.
+ */
+function latestMeaningfulReviewStates(reviews, headSha) {
+  const latestStatesByAuthor = new Map();
+
+  for (const review of reviews || []) {
+    const login = reviewLogin(review);
+    if (!login || !reviewAppliesToHead(review, headSha)) {
+      continue;
+    }
+
+    const state = String(review.state || '').toUpperCase();
+    if (!MEANINGFUL_REVIEW_STATES.has(state)) {
+      continue;
+    }
+
+    latestStatesByAuthor.set(login, state);
+  }
+
+  return latestStatesByAuthor;
+}
+
+function hasCurrentHeadAutoApproval(reviews, headSha, env = process.env) {
+  const approverLogins = configuredApproverLogins(env);
+  for (const review of reviews || []) {
+    if (isAutoApproverReview(review, approverLogins)) {
+      approverLogins.add(reviewLogin(review));
+    }
+  }
+
+  const latestStatesByAuthor = latestMeaningfulReviewStates(reviews, headSha);
+  for (const login of approverLogins) {
+    if (latestStatesByAuthor.get(login) === 'APPROVED') {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+async function listAllPullReviews(github, { owner, repo, pullNumber }) {
+  const params = {
+    owner,
+    repo,
+    pull_number: pullNumber,
+    per_page: REVIEW_PAGE_SIZE,
+  };
+
+  if (github && typeof github.paginate === 'function') {
+    const paginated = await github.paginate(github.rest.pulls.listReviews, params);
+    if (Array.isArray(paginated)) {
+      return paginated;
+    }
+
+    if (paginated && Array.isArray(paginated.data)) {
+      return paginated.data;
+    }
+
+    return [];
+  }
+
+  const reviews = [];
+  for (let page = 1; page <= MAX_REVIEW_PAGES; page += 1) {
+    const response = await github.rest.pulls.listReviews({
+      ...params,
+      page,
+    });
+    const batch = Array.isArray(response && response.data) ? response.data : [];
+    reviews.push(...batch);
+    if (batch.length < REVIEW_PAGE_SIZE) {
+      break;
+    }
+  }
+
+  return reviews;
+}
+
 async function runAutoMergeGate({ github, context, sleep } = {}) {
   if (!github || !context || !context.repo || !context.payload) {
     throw new Error('Auto-merge gate requires the github and context objects from actions/github-script.');
@@ -292,28 +433,21 @@ async function runAutoMergeGate({ github, context, sleep } = {}) {
     || message.includes('Merge method');
 
   if (enableAutoApproval) {
-    const { data: reviews } = await github.rest.pulls.listReviews({
+    const liveSha = headShaOf(beforeApproval);
+    const reviews = await listAllPullReviews(github, {
       owner,
       repo,
-      pull_number: pullNumber,
+      pullNumber,
     });
 
-    const latestStatesByAuthor = new Map();
-    for (const review of reviews) {
-      if (!review.user || !review.user.login) {
-        continue;
-      }
-
-      latestStatesByAuthor.set(review.user.login, review.state);
-    }
-
-    if (latestStatesByAuthor.get('github-actions[bot]') !== 'APPROVED') {
+    if (!hasCurrentHeadAutoApproval(reviews, liveSha)) {
       await github.rest.pulls.createReview({
         owner,
         repo,
         pull_number: pullNumber,
+        commit_id: liveSha,
         event: 'APPROVE',
-        body: 'Automatically approved after all configured review-engine checks passed.',
+        body: AUTO_APPROVAL_BODY,
       });
     }
   }
@@ -548,9 +682,13 @@ async function runAutoMergeGate({ github, context, sleep } = {}) {
 
 module.exports = {
   DEFAULT_BLOCKING_LABELS,
+  AUTO_APPROVAL_BODY,
   parseBlockingLabels,
   evaluateAutoMergeGuard,
   isUpdateMergeCommit,
   isClosedOrDraftMergeError,
+  latestMeaningfulReviewStates,
+  hasCurrentHeadAutoApproval,
+  listAllPullReviews,
   runAutoMergeGate,
 };

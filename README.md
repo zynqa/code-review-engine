@@ -105,7 +105,7 @@ Behavior:
 - reloads the pull request from the GitHub API immediately before approving and immediately before merging, and decides from that live response. The workflow event payload stays frozen at the moment the run started
 - skips the job successfully, without merging and without deleting the head branch, when the live pull request is not open, is a draft, has a head SHA other than the one this run reviewed, or carries a blocking label. A branch update performed by this gate is still merged; a later push is not
 - skips the whole job when the triggering event already marks the pull request as a draft, so a draft never receives an approval from the gate. Callers that open drafts should include `ready_for_review` in `pull_request.types` so the gate runs once the pull request is marked ready
-- optionally posts an approval review from `github-actions[bot]`
+- optionally posts an approval review from the merge GitHub App (`zynqa-reviewer[bot]`) or `github-actions[bot]`, and skips a second approval when that bot already approved the current head commit
 - selects an allowed repository merge method automatically
 - updates the PR branch if needed, except for PRs into a base listed in `skip-update-branch-bases` (environment branches such as `staging`, whose unreleased work must not reach feature branches)
 - prefers direct merge first
@@ -160,7 +160,7 @@ jobs:
 | `enable-pr-validation` | `false` | Enforces PR title, branch, description, and commit conventions |
 | `forbidden-content-patterns` | `''` | Newline-separated content policy patterns, `Label::regex` or a bare regex |
 | `content-policy-allowed-terms` | `''` | Terms ignored by the content policy check |
-| `enable-auto-approval` | `false` | Allows `github-actions[bot]` to approve the PR before merge |
+| `enable-auto-approval` | `false` | Allows the merge GitHub App or `github-actions[bot]` to approve the PR before merge |
 | `blocking-labels` | `do not merge,do-not-merge,wip` | Case-insensitive labels that stop auto-merge. Replaces the default list. A blank value keeps the defaults |
 | `enable-module-registration` | `true` | Validates Magento module registration consistency |
 | `enable-static-analysis` | `true` | Runs PHPCS, PHPStan, PHPMD, and Composer audit on the relevant changed files |
