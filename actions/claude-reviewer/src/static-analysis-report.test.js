@@ -5,42 +5,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-
-// ─── Inline the pure helpers under test ──────────────────────────────────────
-// We duplicate the functions here rather than requiring the module so that the
-// test does not try to execute main() or read from the filesystem.
-
-function buildSummary(findings, depsInstallOutcome) {
-  const marker = '<!-- zynqa-static-analysis-summary -->';
-  let body = `${marker}\n## Static Analysis Summary\n\n`;
-
-  if (depsInstallOutcome === 'failure') {
-    body +=
-      ':warning: Static analysis could not complete because the dependency install step failed. ' +
-      'Check the workflow logs for details. This commonly happens when a `require-dev` package ' +
-      'includes a Composer plugin that is not in `config.allow-plugins`.\n';
-    return body;
-  }
-
-  if (findings.length === 0) {
-    body += 'No static-analysis issues were found.\n';
-    return body;
-  }
-
-  const total = findings.length;
-  const toolCounts = findings.reduce((acc, f) => {
-    acc[f.tool] = (acc[f.tool] || 0) + 1;
-    return acc;
-  }, {});
-
-  body += `Found **${total}** issue${total === 1 ? '' : 's'}.\n\n`;
-  body += Object.entries(toolCounts)
-    .map(([tool, count]) => `- **${tool}**: ${count}`)
-    .join('\n');
-  body += '\n\nSee the inline review comments and GitHub annotations for line-level details.\n';
-
-  return body;
-}
+const { buildSummary } = require('./static-analysis-report');
 
 function normalizePath(filePath) {
   if (!filePath) return null;
@@ -78,8 +43,6 @@ function dedupeFindings(findings) {
   });
 }
 
-// ─── Tests ───────────────────────────────────────────────────────────────────
-
 test('buildSummary – no findings, install succeeded', () => {
   const result = buildSummary([], '');
   assert.ok(result.includes('<!-- zynqa-static-analysis-summary -->'));
@@ -93,19 +56,25 @@ test('buildSummary – no findings, install outcome is empty string (step was sk
   assert.ok(!result.includes(':warning:'));
 });
 
-test('buildSummary – install step failed emits warning instead of "no issues"', () => {
-  const result = buildSummary([], 'failure');
+test('buildSummary – install step failed emits warning instead of "no issues" only', () => {
+  const result = buildSummary([], 'failure', {}, {
+    composerInstallLog: 'Failed to clone https://github.com/example/private.git via https, ssh protocols.\nfatal: Authentication failed\n',
+  });
   assert.ok(result.includes('<!-- zynqa-static-analysis-summary -->'));
   assert.ok(result.includes(':warning:'));
-  assert.ok(result.includes('dependency install step failed'));
-  assert.ok(!result.includes('No static-analysis issues were found.'));
+  assert.ok(result.includes('dependency install failed'));
+  assert.ok(result.includes('Authentication failed'));
+  assert.ok(!result.includes('allow-plugins'));
 });
 
-test('buildSummary – install failure takes precedence even when findings exist', () => {
+test('buildSummary – install failure still reports findings from tools that ran', () => {
   const findings = [{ tool: 'PHPCS', path: 'src/Foo.php', line: 1, rule: 'PSR2', message: 'bad', level: 'error' }];
-  const result = buildSummary(findings, 'failure');
+  const result = buildSummary(findings, 'failure', {}, {
+    composerInstallLog: 'Your requirements could not be resolved to an installable set of packages.\n',
+  });
   assert.ok(result.includes(':warning:'));
-  assert.ok(!result.includes('Found **1**'));
+  assert.ok(result.includes('Found **1** issue.'));
+  assert.ok(result.includes('- **PHPCS**: 1'));
 });
 
 test('buildSummary – single finding produces singular wording', () => {

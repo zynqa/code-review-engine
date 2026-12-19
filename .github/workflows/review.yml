@@ -110,6 +110,8 @@ on:
         required: false
       AUTOMERGE_APP_PRIVATE_KEY:
         required: false
+      COMPOSER_AUTH:
+        required: false
 
 jobs:
   pr-validation:
@@ -298,9 +300,9 @@ jobs:
 
             console.log(`PHPCS targets: ${phpcsFiles.length}`);
             console.log(`PHPMD targets: ${phpFiles.length}`);
-            console.log(`PHPStan targets: ${isStandaloneModuleRepo ? 0 : phpFiles.length}`);
+            console.log(`PHPStan targets: ${phpFiles.length}`);
             if (isStandaloneModuleRepo) {
-              console.log('Detected standalone Magento module repository. PHPStan is skipped because the workflow does not install a full Magento dependency graph for these repos. PHPCS and PHPMD still run.');
+              console.log('Detected standalone Magento module repository. PHPCS and PHPMD run on changed files. PHPStan runs only when COMPOSER_AUTH is configured and project dependency bootstrap creates vendor/autoload.php.');
             }
 
       - name: Checkout review engine
@@ -361,10 +363,23 @@ jobs:
 
       - name: Install project dependencies for static analysis
         id: install-deps
-        if: steps.changed-files.outputs.php_count != '0' && steps.changed-files.outputs.is_standalone_module_repo != 'true'
+        if: steps.changed-files.outputs.php_count != '0' && (steps.changed-files.outputs.is_standalone_module_repo != 'true' || (secrets.COMPOSER_AUTH != '' && hashFiles('composer.json') != ''))
+        continue-on-error: true
+        env:
+          COMPOSER_AUTH: ${{ secrets.COMPOSER_AUTH }}
         run: |
+          log="${RUNNER_TEMP}/composer-install.log"
+          : > "$log"
+
+          # Composer treats an empty COMPOSER_AUTH value as invalid credentials.
+          # Keep the variable only when the optional secret actually has content.
+          if [ -z "${COMPOSER_AUTH:-}" ]; then
+            unset COMPOSER_AUTH
+          fi
+
           if [ ! -f composer.json ]; then
-            echo "composer.json not found; skipping project dependency bootstrap."
+            echo "composer.json not found; skipping project dependency bootstrap." | tee "$log"
+            echo "autoload_present=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -376,6 +391,7 @@ jobs:
           # --no-plugins is passed in both branches so that Composer plugins declared in
           # require-dev (e.g. pestphp/pest-plugin) do not block the install. The bootstrap
           # only needs an autoloader for PHPStan; no plugin logic is required here.
+          set +e
           if [ -f composer.lock ]; then
             composer install \
               --no-plugins \
@@ -383,17 +399,25 @@ jobs:
               --no-progress \
               --no-scripts \
               --prefer-dist \
-              --ignore-platform-reqs
+              --ignore-platform-reqs 2>&1 | tee "$log"
           else
-            echo "No composer.lock (library repository); resolving dependencies fresh."
+            echo "No composer.lock (library repository); resolving dependencies fresh." | tee "$log"
             composer update \
               --no-plugins \
               --no-interaction \
               --no-progress \
               --no-scripts \
               --prefer-dist \
-              --ignore-platform-reqs
+              --ignore-platform-reqs 2>&1 | tee -a "$log"
           fi
+          exit_code=${PIPESTATUS[0]}
+
+          if [ -f vendor/autoload.php ]; then
+            echo "autoload_present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "autoload_present=false" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$exit_code"
 
       - name: Register PHPCS standards
         if: steps.changed-files.outputs.phpcs_count != '0'
@@ -467,7 +491,7 @@ jobs:
 
       - name: PHPStan
         id: phpstan
-        if: steps.changed-files.outputs.php_count != '0' && steps.changed-files.outputs.is_standalone_module_repo != 'true'
+        if: steps.changed-files.outputs.php_count != '0' && ((steps.changed-files.outputs.is_standalone_module_repo != 'true' && steps.install-deps.outcome != 'failure') || (steps.changed-files.outputs.is_standalone_module_repo == 'true' && steps.install-deps.outcome == 'success' && steps.install-deps.outputs.autoload_present == 'true'))
         run: |
           set +e
           PHPSTAN_BIN="phpstan"
@@ -684,6 +708,10 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           STATIC_REPORTS_DIR: ${{ github.workspace }}
           DEPS_INSTALL_OUTCOME: ${{ steps.install-deps.outcome }}
+          COMPOSER_INSTALL_LOG: ${{ runner.temp }}/composer-install.log
+          IS_STANDALONE_MODULE_REPO: ${{ steps.changed-files.outputs.is_standalone_module_repo }}
+          COMPOSER_AUTH_CONFIGURED: ${{ secrets.COMPOSER_AUTH != '' && 'true' || 'false' }}
+          PHPSTAN_STEP_OUTCOME: ${{ steps.phpstan.outcome }}
         run: node .code-review-engine/actions/claude-reviewer/src/static-analysis-report.js
 
       - name: Fail on static-analysis findings
@@ -742,6 +770,13 @@ jobs:
               exit 1
             fi
           done
+
+          # Non-standalone repositories still fail the gate when project dependencies
+          # cannot be installed. Standalone Magento modules skip PHPStan cleanly instead.
+          if [ "${{ steps.install-deps.outcome }}" = "failure" ] && [ "${{ steps.changed-files.outputs.is_standalone_module_repo }}" != "true" ]; then
+            echo "Project dependency install failed. See the static-analysis summary for the sanitized Composer error."
+            exit 1
+          fi
 
   # ─────────────────────────────────────────
   # Layer 2 — AI Review (skips gracefully if no API key)
@@ -835,7 +870,13 @@ jobs:
           tools: composer
 
       - name: Install dependencies
-        run: composer install --no-interaction --no-progress
+        env:
+          COMPOSER_AUTH: ${{ secrets.COMPOSER_AUTH }}
+        run: |
+          if [ -z "${COMPOSER_AUTH:-}" ]; then
+            unset COMPOSER_AUTH
+          fi
+          composer install --no-interaction --no-progress
 
       - name: Run tests
         run: ${{ inputs.test-command }}

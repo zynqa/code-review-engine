@@ -272,18 +272,153 @@ function countByTool(findings) {
   }, {});
 }
 
-function buildSummary(findings, depsInstallOutcome, audit = {}) {
+const COMPOSER_ERROR_EXCERPT_LIMIT = 1800;
+
+function redactComposerSecrets(text) {
+  let sanitized = String(text || '');
+
+  sanitized = sanitized.replace(
+    /\b((?:https?|ssh|git):\/\/)([^/\s"'<>]+):([^/\s"'<>]+)@/gi,
+    '$1[redacted]@'
+  );
+  sanitized = sanitized.replace(
+    /\bAuthorization:\s*(Bearer|Basic|token)\s+\S+/gi,
+    'Authorization: $1 [redacted]'
+  );
+  sanitized = sanitized.replace(/\bBearer\s+[A-Za-z0-9._\-+=\/]+/gi, 'Bearer [redacted]');
+  sanitized = sanitized.replace(/\bgithub_pat_[A-Za-z0-9_]+\b/g, '[redacted]');
+  sanitized = sanitized.replace(/\bgh[pousr]_[A-Za-z0-9_]+\b/g, '[redacted]');
+  sanitized = sanitized.replace(
+    /("?(?:github-oauth|gitlab-oauth|gitlab-token|bitbucket-oauth|bearer|password|token|COMPOSER_AUTH)"?\s*:\s*)("[^"]*"|'[^']*'|\{[^{}]*\}|\S+)/gi,
+    '$1"[redacted]"'
+  );
+  sanitized = sanitized.replace(
+    /\bCOMPOSER_AUTH\s*=\s*("[^"]*"|'[^']*'|\S+)/gi,
+    'COMPOSER_AUTH=[redacted]'
+  );
+
+  return sanitized;
+}
+
+function readComposerInstallLog(logPath) {
+  if (!logPath || !fs.existsSync(logPath)) {
+    return '';
+  }
+  return fs.readFileSync(logPath, 'utf8');
+}
+
+function extractComposerError(logText) {
+  const sanitized = redactComposerSecrets(logText).replace(/\r\n/g, '\n').trim();
+  if (!sanitized) {
+    return '';
+  }
+
+  const lines = sanitized.split('\n').map((line) => line.replace(/\s+$/g, ''));
+  const startPattern = /your requirements could not be resolved|failed to (?:clone|download|execute|install)|\[(?:RuntimeException|Exception|Error)\]|authentication failed|access denied|http basic|could not authenticate|invalid credentials|the following exception|problem \d+|package .+ not found|does not match the constraint|allow-plugins|plugin .+ (?:is|was) (?:blocked|not allowed)/i;
+
+  let start = lines.findIndex((line) => startPattern.test(line));
+  if (start === -1) {
+    start = Math.max(0, lines.length - 20);
+  }
+
+  const excerpt = lines
+    .slice(start, start + 28)
+    .filter((line) => line.trim() !== '')
+    .join('\n')
+    .trim();
+
+  if (excerpt.length <= COMPOSER_ERROR_EXCERPT_LIMIT) {
+    return excerpt;
+  }
+  return `${excerpt.slice(0, COMPOSER_ERROR_EXCERPT_LIMIT).trim()}\n…`;
+}
+
+function composerErrorMentionsAllowPlugins(logText) {
+  return /allow-plugins|plugin(?:s)? (?:is|are|was|were) (?:blocked|not allowed)|contains a Composer plugin which is blocked|not in(?: the)? (?:config\.)?allow-plugins/i.test(
+    String(logText || '')
+  );
+}
+
+function composerErrorLooksLikeAuthFailure(logText) {
+  return /authentication failed|access denied|http basic|could not authenticate|invalid credentials|401\b|403\b|permission denied \(publickey\)|failed to clone .+ via https|could not be downloaded|failed to download .+ (?:401|403)|the requested url returned error: 40[13]/i.test(
+    String(logText || '')
+  );
+}
+
+function composerErrorLooksLikeVersionConflict(logText) {
+  return /your requirements could not be resolved|does not match the constraint|conflict(?:s|ing)? with|nothing (?:installable|to install)|could not be resolved to an installable set/i.test(
+    String(logText || '')
+  );
+}
+
+function formatComposerErrorBlock(logText) {
+  const excerpt = extractComposerError(logText);
+  if (!excerpt) {
+    return 'The Composer install log was missing or empty. Check the workflow logs for the install step.\n';
+  }
+  return `Composer error:\n\n\`\`\`\n${excerpt}\n\`\`\`\n`;
+}
+
+function buildInstallFailureNotice(logText, { standalone = false } = {}) {
+  let body = standalone
+    ? ':warning: Standalone Magento module dependency bootstrap failed. PHPStan was skipped. PHPCS and PHPMD still ran.\n\n'
+    : ':warning: Project dependency install failed. PHPStan was skipped because the project autoloader is unavailable. PHPCS and PHPMD still ran.\n\n';
+
+  body += formatComposerErrorBlock(logText);
+
+  if (composerErrorMentionsAllowPlugins(logText)) {
+    body += '\nThis error mentions Composer plugin blocking. Allow the plugin in `config.allow-plugins`, or keep using `--no-plugins` for this bootstrap.\n';
+  }
+
+  if (composerErrorLooksLikeAuthFailure(logText)) {
+    body += '\nThis looks like a private-package authentication failure. Configure `COMPOSER_AUTH` once as a GitHub Organization Actions secret on `zynqa` and keep `secrets: inherit` on the caller workflow, or set the same secret on the repository.\n';
+  } else if (composerErrorLooksLikeVersionConflict(logText) && !composerErrorMentionsAllowPlugins(logText)) {
+    body += '\nThis looks like a Composer version or constraint conflict. Check `composer.json` and `composer.lock` for the packages named above.\n';
+  }
+
+  body += '\n';
+  return body;
+}
+
+function buildStandalonePhpstanSkipNotice({
+  composerAuthConfigured,
+  depsInstallOutcome,
+  composerInstallLog,
+}) {
+  if (depsInstallOutcome === 'failure') {
+    return buildInstallFailureNotice(composerInstallLog, { standalone: true });
+  }
+
+  if (!composerAuthConfigured) {
+    return ':information_source: PHPStan was skipped for this standalone Magento module repository because `COMPOSER_AUTH` is not configured, so the workflow did not install a Magento dependency graph. PHPCS and PHPMD still ran. Set `COMPOSER_AUTH` as a GitHub Organization Actions secret on `zynqa` (callers keep `secrets: inherit`) to let standalone modules bootstrap dependencies and run PHPStan.\n\n';
+  }
+
+  if (depsInstallOutcome === 'skipped' || depsInstallOutcome === '') {
+    return ':information_source: PHPStan was skipped for this standalone Magento module repository because project dependency bootstrap did not run. PHPCS and PHPMD still ran.\n\n';
+  }
+
+  return ':information_source: PHPStan was skipped for this standalone Magento module repository because dependency bootstrap finished without `vendor/autoload.php`. PHPCS and PHPMD still ran.\n\n';
+}
+
+function buildSummary(findings, depsInstallOutcome, audit = {}, context = {}) {
   const toolCounts = countByTool(findings);
   const total = findings.length;
   const marker = '<!-- zynqa-static-analysis-summary -->';
+  const composerInstallLog = context.composerInstallLog || '';
+  const isStandalone = context.isStandaloneModuleRepo === true || context.isStandaloneModuleRepo === 'true';
+  const composerAuthConfigured = context.composerAuthConfigured === true || context.composerAuthConfigured === 'true';
+  const phpstanOutcome = context.phpstanOutcome || '';
 
   let body = `${marker}\n## Static Analysis Summary\n\n`;
 
   if (depsInstallOutcome === 'failure') {
-    body += ':warning: Static analysis could not complete because the dependency install step failed. ' +
-      'Check the workflow logs for details. This commonly happens when a `require-dev` package ' +
-      'includes a Composer plugin that is not in `config.allow-plugins`.\n';
-    return body;
+    body += buildInstallFailureNotice(composerInstallLog, { standalone: isStandalone });
+  } else if (isStandalone && phpstanOutcome !== 'success' && phpstanOutcome !== 'failure') {
+    body += buildStandalonePhpstanSkipNotice({
+      composerAuthConfigured,
+      depsInstallOutcome,
+      composerInstallLog,
+    });
   }
 
   if (audit.unavailable) {
@@ -615,7 +750,12 @@ async function main() {
   findings.forEach(emitAnnotation);
   const inlineCommentsPosted = await postInlineComments(findings);
 
-  const summary = buildSummary(findings, depsInstallOutcome, audit);
+  const summary = buildSummary(findings, depsInstallOutcome, audit, {
+    composerInstallLog: readComposerInstallLog(process.env.COMPOSER_INSTALL_LOG || ''),
+    isStandaloneModuleRepo: process.env.IS_STANDALONE_MODULE_REPO || '',
+    composerAuthConfigured: process.env.COMPOSER_AUTH_CONFIGURED || '',
+    phpstanOutcome: process.env.PHPSTAN_STEP_OUTCOME || '',
+  });
   await upsertSummaryComment(summary);
 
   for (const [name, value] of Object.entries(outputs)) {
@@ -637,6 +777,12 @@ module.exports = {
   parsePhpstan,
   parsePhpmd,
   parseComposerAudit,
+  redactComposerSecrets,
+  extractComposerError,
+  composerErrorMentionsAllowPlugins,
+  composerErrorLooksLikeAuthFailure,
+  composerErrorLooksLikeVersionConflict,
+  readComposerInstallLog,
   buildSummary,
   assembleStaticAnalysisReport,
   toolExitFailsBackstop,
