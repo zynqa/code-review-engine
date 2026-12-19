@@ -46,7 +46,7 @@ Standalone Magento module repositories (`composer.json` type `magento2-module`, 
 
 If the project dependency install fails, the static-analysis summary posts the real Composer error after redacting credentials, tokens, and embedded URL passwords. The `allow-plugins` hint appears only when the captured error actually mentions plugin blocking. Authentication failures include a hint to configure `COMPOSER_AUTH`.
 
-Composer downloads are cached with `actions/cache` using the OS, PHP version, stack, and `composer.lock` hash. A missing lockfile still restores the nearest cache for that OS and PHP version.
+Composer downloads are cached with `actions/cache` using the OS, PHP version, stack, and a hash of `composer.lock` plus `composer.json`. Including `composer.json` gives standalone Magento modules and libraries without a lockfile a stable cache key. A missing lockfile still restores the nearest download cache for that OS and PHP version. Global analysis tools (`phpcs`, `phpstan`, `phpmd`, and the Magento extras) are cached from Composer's global home, excluding `config.json` and `auth.json`. A Magento cache hit is reused only when `phpstan-magento` and the Magento2 PHPCS standard are present. When `composer.lock` exists, the project `vendor/` directory is cached by lockfile hash in both static analysis and tests. Static analysis skips `composer install` on an exact hit because that job already runs `--no-plugins --no-scripts`. The tests job still runs `composer install` after a restore so Composer scripts and plugins execute.
 
 When `composer.lock` is added or modified and the file is present, the job runs `composer audit --locked --abandoned=report --format=json`. Security advisories are reported on `composer.lock` and fail the check. Abandoned packages are listed in the summary and do not fail the check. If Composer does not return JSON, including when the advisory service is unreachable, the summary says the audit did not run and the check does not fail for that reason.
 
@@ -93,7 +93,7 @@ If AI review is enabled without `ANTHROPIC_API_KEY`, the job fails explicitly.
 
 ### Tests
 
-Optional PHPUnit job for repos that have a working test suite.
+Optional PHPUnit job for repos that have a working test suite. Composer downloads and, when `composer.lock` is present, the project `vendor/` directory are cached the same way as static analysis, with a separate cache key so a full `composer install` is never mixed with the `--no-plugins --no-scripts` analysis bootstrap. The tests job always runs `composer install` after restoring `vendor/`, so `post-install-cmd` and Composer plugins still run.
 
 ### Auto-merge gate
 

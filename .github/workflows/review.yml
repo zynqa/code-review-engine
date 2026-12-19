@@ -338,23 +338,49 @@ jobs:
           php-version: ${{ inputs.php-version }}
           tools: composer
 
-      - name: Resolve Composer cache directory
+      - name: Get Composer cache directory
         id: composer-cache-dir
         if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true'
-        run: echo "dir=$(composer config --global cache-dir)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "dir=$(composer config --global cache-dir)" >> "$GITHUB_OUTPUT"
+          echo "global_home=$(composer global config home)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Composer downloads
         if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true'
         uses: actions/cache@v6
         with:
           path: ${{ steps.composer-cache-dir.outputs.dir }}
-          key: composer-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-${{ hashFiles('composer.lock') }}
+          key: composer-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-${{ hashFiles('composer.lock', 'composer.json') }}
           restore-keys: |
             composer-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-
             composer-${{ runner.os }}-php${{ inputs.php-version }}-
 
+      # Cache only the installed global packages. config.json and auth.json stay
+      # out of the cache so credentials and global repository config cannot leak.
+      - name: Cache global analysis tools
+        id: cache-global-tools
+        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ steps.composer-cache-dir.outputs.global_home }}/vendor
+            ${{ steps.composer-cache-dir.outputs.global_home }}/composer.json
+            ${{ steps.composer-cache-dir.outputs.global_home }}/composer.lock
+          key: composer-tools-v1-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-${{ hashFiles('.code-review-engine/.github/workflows/review.yml') }}
+
+      - name: Cache project vendor (static analysis)
+        id: cache-vendor-sa
+        if: steps.changed-files.outputs.php_count != '0' && steps.changed-files.outputs.is_standalone_module_repo != 'true' && hashFiles('composer.lock') != ''
+        uses: actions/cache@v6
+        with:
+          path: vendor
+          key: composer-vendor-sa-v1-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-${{ hashFiles('composer.lock') }}
+
       - name: Install analysis tools
         if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0'
+        env:
+          GLOBAL_TOOLS_CACHE_HIT: ${{ steps.cache-global-tools.outputs.cache-hit }}
+          GLOBAL_COMPOSER_HOME: ${{ steps.composer-cache-dir.outputs.global_home }}
         run: |
           composer global config audit.block-insecure false
           # Magento Coding Standard 42 registers itself through this installer. Composer 2 blocks it
@@ -378,7 +404,29 @@ jobs:
             )
           fi
 
-          composer global require "${packages[@]}" --no-interaction --no-progress
+          global_home="${GLOBAL_COMPOSER_HOME:-}"
+          global_bin="${global_home}/vendor/bin"
+          cache_reusable=false
+          if [ "${GLOBAL_TOOLS_CACHE_HIT:-}" = "true" ] \
+            && [ -x "${global_bin}/phpcs" ] \
+            && [ -x "${global_bin}/phpstan" ] \
+            && [ -x "${global_bin}/phpmd" ]; then
+            cache_reusable=true
+            # Magento analysis needs the coding standard and phpstan-magento.
+            # A partial cache that only restored phpcs/phpstan/phpmd must not
+            # skip composer global require, or PHPStan later misses the extension.
+            if [ "${{ inputs.stack }}" = "magento" ]; then
+              if [ ! -f "${global_home}/vendor/bitexpert/phpstan-magento/extension.neon" ] \
+                || ! "${global_bin}/phpcs" -i | grep -q 'Magento2'; then
+                cache_reusable=false
+              fi
+            fi
+          fi
+          if [ "$cache_reusable" = "true" ]; then
+            echo "Cached global analysis tools reused."
+          else
+            composer global require "${packages[@]}" --no-interaction --no-progress
+          fi
 
       - name: Install project dependencies for static analysis
         id: install-deps
@@ -389,6 +437,7 @@ jobs:
           REVIEW_STACK: ${{ inputs.stack }}
           IS_STANDALONE_MODULE_REPO: ${{ steps.changed-files.outputs.is_standalone_module_repo }}
           STANDALONE_COMPOSER_REPOSITORIES: ${{ inputs.standalone-composer-repositories }}
+          CACHE_VENDOR_SA_HIT: ${{ steps.cache-vendor-sa.outputs.cache-hit }}
         run: |
           log="${RUNNER_TEMP}/composer-install.log"
           : > "$log"
@@ -402,6 +451,12 @@ jobs:
           if [ ! -f composer.json ]; then
             echo "composer.json not found; skipping project dependency bootstrap." | tee "$log"
             echo "autoload_present=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${CACHE_VENDOR_SA_HIT:-}" = "true" ] && [ -f vendor/autoload.php ]; then
+            echo "Restored project vendor/ from cache; skipping composer install." | tee "$log"
+            echo "autoload_present=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -996,6 +1051,27 @@ jobs:
           php-version: ${{ inputs.php-version }}
           tools: composer
 
+      - name: Get Composer cache directory
+        id: composer-cache-dir
+        run: echo "dir=$(composer config --global cache-dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer downloads
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.composer-cache-dir.outputs.dir }}
+          key: composer-tests-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-${{ hashFiles('composer.lock', 'composer.json') }}
+          restore-keys: |
+            composer-tests-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-
+            composer-tests-${{ runner.os }}-php${{ inputs.php-version }}-
+
+      - name: Cache project vendor (tests)
+        id: cache-vendor-tests
+        if: hashFiles('composer.lock') != ''
+        uses: actions/cache@v6
+        with:
+          path: vendor
+          key: composer-vendor-tests-v1-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-${{ hashFiles('composer.lock') }}
+
       - name: Install dependencies
         env:
           COMPOSER_AUTH: ${{ secrets.COMPOSER_AUTH }}
@@ -1003,7 +1079,11 @@ jobs:
           if [ -z "${COMPOSER_AUTH:-}" ]; then
             unset COMPOSER_AUTH
           fi
-          composer install --no-interaction --no-progress
+          # Always run composer install so post-install-cmd and plugins still
+          # execute after a vendor/ cache restore (package:discover, Magento
+          # plugins that write outside vendor/). Composer skips download and
+          # extract when the cached packages are already present.
+          composer install --no-interaction --prefer-dist --no-progress
 
       - name: Run tests
         run: ${{ inputs.test-command }}
