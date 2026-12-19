@@ -535,13 +535,23 @@ function buildInstallFailureNotice(logText, { standalone = false } = {}) {
   return body;
 }
 
+function standalonePhpstanOptedOut(value) {
+  return value === false || value === 'false';
+}
+
 function buildStandalonePhpstanSkipNotice({
   composerAuthConfigured,
   depsInstallOutcome,
   composerInstallLog,
+  standalonePhpstanOptIn,
 }) {
   if (depsInstallOutcome === 'failure') {
     return buildInstallFailureNotice(composerInstallLog, { standalone: true });
+  }
+
+  // Default-off opt-in: a skipped install is expected, not a bootstrap failure.
+  if (standalonePhpstanOptedOut(standalonePhpstanOptIn)) {
+    return ':information_source: PHPStan was skipped for this standalone Magento module repository because it has no `phpstan.neon`, `phpstan.neon.dist`, or `phpstan.dist.neon` config and `enable-standalone-phpstan` is false. PHPCS and PHPMD still ran. Add `phpstan.neon` with the full Magento dependency graph in `composer.json`, or set `enable-standalone-phpstan: true`, to bootstrap dependencies and run PHPStan.\n\n';
   }
 
   if (!composerAuthConfigured) {
@@ -688,6 +698,7 @@ function buildSummary(findings, depsInstallOutcome, audit = {}, context = {}) {
   const isStandalone = context.isStandaloneModuleRepo === true || context.isStandaloneModuleRepo === 'true';
   const composerAuthConfigured = context.composerAuthConfigured === true || context.composerAuthConfigured === 'true';
   const phpstanOutcome = context.phpstanOutcome || '';
+  const standalonePhpstanOptIn = context.standalonePhpstanOptIn;
   const toolCrashes = Array.isArray(context.toolCrashes) ? context.toolCrashes : [];
 
   let body = `${marker}\n## Static Analysis Summary\n\n`;
@@ -699,6 +710,7 @@ function buildSummary(findings, depsInstallOutcome, audit = {}, context = {}) {
       composerAuthConfigured,
       depsInstallOutcome,
       composerInstallLog,
+      standalonePhpstanOptIn,
     });
   }
 
@@ -1081,6 +1093,7 @@ async function main() {
   const summary = buildSummary(findings, depsInstallOutcome, audit, {
     composerInstallLog: readComposerInstallLog(process.env.COMPOSER_INSTALL_LOG || ''),
     isStandaloneModuleRepo: process.env.IS_STANDALONE_MODULE_REPO || '',
+    standalonePhpstanOptIn: process.env.STANDALONE_PHPSTAN_OPT_IN || '',
     composerAuthConfigured: process.env.COMPOSER_AUTH_CONFIGURED || '',
     phpstanOutcome: process.env.PHPSTAN_STEP_OUTCOME || '',
     toolCrashes,
