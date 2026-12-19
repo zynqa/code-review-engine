@@ -405,10 +405,24 @@ jobs:
           fi
 
           global_home="${GLOBAL_COMPOSER_HOME:-}"
+          global_bin="${global_home}/vendor/bin"
+          cache_reusable=false
           if [ "${GLOBAL_TOOLS_CACHE_HIT:-}" = "true" ] \
-            && [ -x "${global_home}/vendor/bin/phpcs" ] \
-            && [ -x "${global_home}/vendor/bin/phpstan" ] \
-            && [ -x "${global_home}/vendor/bin/phpmd" ]; then
+            && [ -x "${global_bin}/phpcs" ] \
+            && [ -x "${global_bin}/phpstan" ] \
+            && [ -x "${global_bin}/phpmd" ]; then
+            cache_reusable=true
+            # Magento analysis needs the coding standard and phpstan-magento.
+            # A partial cache that only restored phpcs/phpstan/phpmd must not
+            # skip composer global require, or PHPStan later misses the extension.
+            if [ "${{ inputs.stack }}" = "magento" ]; then
+              if [ ! -f "${global_home}/vendor/bitexpert/phpstan-magento/extension.neon" ] \
+                || ! "${global_bin}/phpcs" -i | grep -q 'Magento2'; then
+                cache_reusable=false
+              fi
+            fi
+          fi
+          if [ "$cache_reusable" = "true" ]; then
             echo "Cached global analysis tools reused."
           else
             composer global require "${packages[@]}" --no-interaction --no-progress
@@ -1061,16 +1075,15 @@ jobs:
       - name: Install dependencies
         env:
           COMPOSER_AUTH: ${{ secrets.COMPOSER_AUTH }}
-          CACHE_VENDOR_TESTS_HIT: ${{ steps.cache-vendor-tests.outputs.cache-hit }}
         run: |
           if [ -z "${COMPOSER_AUTH:-}" ]; then
             unset COMPOSER_AUTH
           fi
-          if [ "${CACHE_VENDOR_TESTS_HIT:-}" = "true" ] && [ -f vendor/autoload.php ]; then
-            echo "Restored project vendor/ from cache; skipping composer install."
-            exit 0
-          fi
-          composer install --no-interaction --no-progress
+          # Always run composer install so post-install-cmd and plugins still
+          # execute after a vendor/ cache restore (package:discover, Magento
+          # plugins that write outside vendor/). Composer skips download and
+          # extract when the cached packages are already present.
+          composer install --no-interaction --prefer-dist --no-progress
 
       - name: Run tests
         run: ${{ inputs.test-command }}

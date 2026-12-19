@@ -60,9 +60,9 @@ test('tests job caches Composer downloads and project vendor', () => {
     /key: composer-vendor-tests-v1-\$\{\{ runner\.os \}\}-php\$\{\{ inputs\.php-version \}\}-\$\{\{ inputs\.stack \}\}-\$\{\{ hashFiles\('composer\.lock'\) \}\}/
   );
   assert.doesNotMatch(vendor, /restore-keys:/);
-  assert.match(install, /CACHE_VENDOR_TESTS_HIT: \$\{\{ steps\.cache-vendor-tests\.outputs\.cache-hit \}\}/);
-  assert.match(install, /CACHE_VENDOR_TESTS_HIT:-\}" = "true" \] && \[ -f vendor\/autoload\.php \]/);
-  assert.match(install, /skipping composer install/);
+  assert.match(install, /composer install --no-interaction --prefer-dist --no-progress/);
+  assert.doesNotMatch(install, /skipping composer install/);
+  assert.doesNotMatch(install, /CACHE_VENDOR_TESTS_HIT/);
 });
 
 test('static-analysis caches global tools without auth.json or config.json', () => {
@@ -84,11 +84,15 @@ test('static-analysis caches global tools without auth.json or config.json', () 
     /key: composer-tools-v1-\$\{\{ runner\.os \}\}-php\$\{\{ inputs\.php-version \}\}-\$\{\{ inputs\.stack \}\}-\$\{\{ hashFiles\('\.code-review-engine\/\.github\/workflows\/review\.yml'\) \}\}/
   );
   assert.match(installTools, /GLOBAL_TOOLS_CACHE_HIT: \$\{\{ steps\.cache-global-tools\.outputs\.cache-hit \}\}/);
-  assert.match(installTools, /vendor\/bin\/phpcs/);
-  assert.match(installTools, /vendor\/bin\/phpstan/);
-  assert.match(installTools, /vendor\/bin\/phpmd/);
+  assert.match(installTools, /\$\{global_bin\}\/phpcs/);
+  assert.match(installTools, /\$\{global_bin\}\/phpstan/);
+  assert.match(installTools, /\$\{global_bin\}\/phpmd/);
   assert.match(installTools, /Cached global analysis tools reused/);
   assert.match(installTools, /composer global require "\$\{packages\[@\]\}"/);
+  assert.match(installTools, /inputs\.stack \}\}" = "magento"/);
+  assert.match(installTools, /bitexpert\/phpstan-magento\/extension\.neon/);
+  assert.match(installTools, /"\$\{global_bin\}\/phpcs" -i/);
+  assert.match(installTools, /grep -q 'Magento2'/);
 });
 
 test('vendor caches use distinct sa and tests prefixes and no restore-keys', () => {
