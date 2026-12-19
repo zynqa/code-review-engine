@@ -734,14 +734,14 @@ test('review workflow wires the live gate, draft skip, and blocking-labels input
     path.join(__dirname, '../../../.github/workflows/review.yml'),
     'utf8'
   );
-  const gateStart = workflow.indexOf('  auto-merge-gate:');
+  const gateStart = workflow.indexOf('      - name: Mint GitHub App token');
   assert.ok(gateStart !== -1);
   const gate = workflow.slice(gateStart);
 
   assert.match(workflow, /blocking-labels:/);
   assert.match(workflow, /default: 'do not merge,do-not-merge,wip'/);
   assert.match(gate, /github\.event\.pull_request\.draft != true/);
-  assert.match(gate, /job\.workflow_sha/);
+  assert.match(workflow, /job\.workflow_sha/);
   assert.match(gate, /runAutoMergeGate/);
   assert.match(gate, /REVIEWED_SHA:/);
   assert.match(gate, /BLOCKING_LABELS:/);

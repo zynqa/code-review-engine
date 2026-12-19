@@ -3,8 +3,18 @@ name: Code Review
 on:
   pull_request:
     # ready_for_review is required for drafts: the gate skips drafts, then runs
-    # again when the pull request is marked ready.
+    # again when the pull request is marked ready. edited is kept so title/body
+    # convention checks can re-run; the engine skips heavy analysis when the
+    # head SHA is unchanged and already passed.
     types: [opened, edited, synchronize, reopened, ready_for_review]
+
+# Cancel superseded runs for the same pull request. Keep this group distinct
+# from the reusable workflow's review-engine-* group: a called workflow sees
+# the caller name in github.workflow, and a shared group with
+# cancel-in-progress would cancel the caller as soon as the engine starts.
+concurrency:
+  group: review-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   review:
