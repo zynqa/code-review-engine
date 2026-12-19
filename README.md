@@ -2,12 +2,13 @@
 
 Reusable GitHub Actions review engine for Zynqa Magento and Laravel repositories.
 
-The engine combines deterministic validation, PR-scoped static analysis, optional AI review, and automatic merge handling in a single reusable workflow.
+The engine combines deterministic validation, PR-scoped static analysis, optional AI review, and automatic merge handling in a single reusable workflow and a single billed job.
 
 ## Workflow Overview
 
 ```
 PR Opened/Updated
+  → Plan whether this head SHA already passed
   → PR validation (optional)
   → Magento module registration validation (optional)
   → Static analysis on changed files only (optional)
@@ -15,6 +16,8 @@ PR Opened/Updated
   → PHPUnit tests (optional)
   → Auto-approval + merge gate (optional, based only on enabled checks)
 ```
+
+All of those checks run in a single `Code Review` job so a typical pull request bills one rounded GitHub Actions minute instead of one minute per short check. The reusable workflow cancels an in-progress run for the same pull request when a newer event arrives.
 
 ## What the Engine Does
 
@@ -99,7 +102,9 @@ Optional PHPUnit job for repos that have a working test suite. Composer download
 
 ### Auto-merge gate
 
-The final gate only evaluates checks that are enabled for the consumer repository.
+The final gate only evaluates checks that are enabled for the consumer repository. It runs in the same `Code Review` job after the enabled checks.
+
+When `ready_for_review` or `reopened` arrives and a previous successful Code Review workflow run already exists for the same head SHA, the engine skips static analysis, tests, AI review, module registration, and content policy, then still runs the auto-merge gate so a draft can be approved and merged. If that SHA has not passed yet, or the previous run failed or was cancelled, the full checks run. An `edited` event that only changes the title or body re-runs PR convention checks when they are enabled and skips heavy analysis after a successful SHA review. An `edited` event that changes the base branch re-runs the full review, because the pull request diff changed.
 
 Behavior:
 - reloads the pull request from the GitHub API immediately before approving and immediately before merging, and decides from that live response. The workflow event payload stays frozen at the moment the run started
@@ -127,6 +132,10 @@ name: Code Review
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: review-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   review:
@@ -259,6 +268,7 @@ code-review-engine/
 │       ├── pr-validation-check.js
 │       ├── module-registration-check.js
 │       ├── static-analysis-report.js
+│       ├── review-run-plan.js
 │       └── auto-merge-gate.js
 ├── phpcs/Zynqa/
 ├── prompts/
@@ -269,8 +279,9 @@ code-review-engine/
 ## Operational Notes
 
 - Consumer repositories using `@main` pick up engine changes automatically, including the auto-merge state recheck. `blocking-labels` is optional; omitting it keeps the default label list. Each job checks out the review engine at the workflow commit that was called, so a repository that pins a tag or commit SHA runs the matching scripts, sniffs, and config.
-- Repositories that open draft pull requests should add `ready_for_review` to the caller workflow's `pull_request` types. The gate does not merge a draft, and without that event it waits for a later `synchronize` or `edited` run. This is already how drafts behaved, because GitHub rejects merging them; the gate now skips those runs instead of failing.
-- Template changes still need to be copied into consumer repositories when new inputs are introduced.
+- Repositories that open draft pull requests should add `ready_for_review` to the caller workflow's `pull_request` types. The gate does not merge a draft, and without that event it waits for a later `synchronize` or `edited` run. This is already how drafts behaved, because GitHub rejects merging them; the gate now skips those runs instead of failing. When the head SHA already passed, `ready_for_review` skips the heavy checks and still runs the auto-merge gate.
+- Caller workflows should set `concurrency` with `cancel-in-progress: true`, keyed by workflow name and pull request number, as in [project-template/code-review.yml](project-template/code-review.yml). Keep that group distinct from the reusable workflow group `review-engine-<pr-or-ref>`.
+- Template changes still need to be copied into consumer repositories when new inputs are introduced. After this consolidation, the called job check name is `review / Code Review` when the caller job id is `review`. Update required status checks that still name `review / PR Conventions`, `review / Magento Module Registration`, `review / Content Policy`, `review / Static Analysis`, `review / AI Reviewer`, `review / PHPUnit Tests`, or `review / Auto-merge Gate`.
 - `enable-auto-approval` requires repository settings that allow GitHub Actions to approve pull requests.
 - Auto-merge behavior also depends on the target repository's branch protection and ruleset configuration.
 - Static analysis comments are PR-scoped and refreshed on each run.

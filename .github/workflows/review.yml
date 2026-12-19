@@ -9,7 +9,7 @@ on:
         default: 'magento'
         type: string
       php-version:
-        description: 'PHP version used for the static-analysis and test jobs'
+        description: 'PHP version used for static analysis and tests'
         required: false
         default: '8.2'
         type: string
@@ -123,17 +123,34 @@ on:
       COMPOSER_AUTH:
         required: false
 
+# Distinct from the caller workflow group. In a reusable workflow github.workflow
+# is the caller name, so sharing a group with cancel-in-progress would cancel
+# the caller as soon as this workflow starts.
+concurrency:
+  group: review-engine-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  pr-validation:
-    name: PR Conventions
+  review:
+    name: Code Review
     runs-on: ubuntu-latest
-    if: inputs.enable-pr-validation == true
     permissions:
-      contents: read
+      actions: read
+      checks: read
+      contents: write
       issues: write
       pull-requests: write
+    env:
+      # secrets.* is not allowed in step if: expressions. Map the optional secret
+      # to a job env flag that later steps can test safely.
+      COMPOSER_AUTH_CONFIGURED: ${{ secrets.COMPOSER_AUTH != '' && 'true' || 'false' }}
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       - name: Checkout review engine
         uses: actions/checkout@v7
         with:
@@ -146,7 +163,29 @@ jobs:
         with:
           node-version: '26'
 
+      - name: Plan review run
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_CHANGES: ${{ toJSON(github.event.changes) }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          ENABLE_PR_VALIDATION: ${{ inputs.enable-pr-validation }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: node .code-review-engine/actions/claude-reviewer/src/review-run-plan.js
+
+      # ─────────────────────────────────────────
+      # PR conventions, content policy, module registration
+      # ─────────────────────────────────────────
       - name: Validate PR conventions
+        continue-on-error: true
+        id: pr-validation
+        if: inputs.enable-pr-validation == true && steps.plan.outputs.run_pr_validation == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPO_OWNER: ${{ github.repository_owner }}
@@ -160,62 +199,10 @@ jobs:
           JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
         run: node .code-review-engine/actions/claude-reviewer/src/pr-validation-check.js
 
-  module-registration:
-    name: Magento Module Registration
-    runs-on: ubuntu-latest
-    if: inputs.enable-module-registration == true
-    permissions:
-      contents: read
-      pull-requests: read
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Checkout review engine
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .code-review-engine
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '26'
-
-      - name: Validate module registration
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          REPO_NAME: ${{ github.event.repository.name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: node .code-review-engine/actions/claude-reviewer/src/module-registration-check.js
-
-  content-policy:
-    name: Content Policy
-    runs-on: ubuntu-latest
-    if: inputs.forbidden-content-patterns != ''
-    permissions:
-      contents: read
-      issues: write
-      pull-requests: write
-
-    steps:
-      - name: Checkout review engine
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .code-review-engine
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '26'
-
       - name: Validate content policy
+        continue-on-error: true
+        id: content-policy
+        if: steps.plan.outputs.run_content_policy == 'true' && inputs.forbidden-content-patterns != ''
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPO_OWNER: ${{ github.repository_owner }}
@@ -225,26 +212,23 @@ jobs:
           CONTENT_POLICY_ALLOWED_TERMS: ${{ inputs.content-policy-allowed-terms }}
         run: node .code-review-engine/actions/claude-reviewer/src/content-policy-check.js
 
-  # ─────────────────────────────────────────
-  # Layer 1 — Static Analysis (always runs if enabled)
-  # ─────────────────────────────────────────
-  static-analysis:
-    name: Static Analysis
-    runs-on: ubuntu-latest
-    if: inputs.enable-static-analysis == true
-    permissions:
-      contents: read
-      pull-requests: write
-    env:
-      # secrets.* is not allowed in step if: expressions. Map the optional secret
-      # to a job env flag that later steps can test safely.
-      COMPOSER_AUTH_CONFIGURED: ${{ secrets.COMPOSER_AUTH != '' && 'true' || 'false' }}
+      - name: Validate module registration
+        continue-on-error: true
+        id: module-registration
+        if: steps.plan.outputs.run_heavy == 'true' && inputs.enable-module-registration == true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node .code-review-engine/actions/claude-reviewer/src/module-registration-check.js
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
+      # ─────────────────────────────────────────
+      # Layer 1 — Static Analysis (always runs if enabled)
+      # ─────────────────────────────────────────
       - name: Collect changed files
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true'
         id: changed-files
         uses: actions/github-script@v9
         env:
@@ -343,30 +327,25 @@ jobs:
               }
             }
 
-      - name: Checkout review engine
-        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true'
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .code-review-engine
 
       - name: Setup PHP
-        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true'
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true')
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ inputs.php-version }}
           tools: composer
 
+
       - name: Get Composer cache directory
         id: composer-cache-dir
-        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true'
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true')
         run: |
           echo "dir=$(composer config --global cache-dir)" >> "$GITHUB_OUTPUT"
           echo "global_home=$(composer global config home)" >> "$GITHUB_OUTPUT"
 
+
       - name: Cache Composer downloads
-        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true'
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true')
         uses: actions/cache@v6
         with:
           path: ${{ steps.composer-cache-dir.outputs.dir }}
@@ -377,9 +356,10 @@ jobs:
 
       # Cache only the installed global packages. config.json and auth.json stay
       # out of the cache so credentials and global repository config cannot leak.
+
       - name: Cache global analysis tools
         id: cache-global-tools
-        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0'
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0')
         uses: actions/cache@v6
         with:
           path: |
@@ -388,16 +368,18 @@ jobs:
             ${{ steps.composer-cache-dir.outputs.global_home }}/composer.lock
           key: composer-tools-v1-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-${{ hashFiles('.code-review-engine/.github/workflows/review.yml') }}
 
+
       - name: Cache project vendor (static analysis)
         id: cache-vendor-sa
-        if: steps.changed-files.outputs.php_count != '0' && steps.changed-files.outputs.is_standalone_module_repo != 'true' && hashFiles('composer.lock') != ''
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (steps.changed-files.outputs.php_count != '0' && steps.changed-files.outputs.is_standalone_module_repo != 'true' && hashFiles('composer.lock') != '')
         uses: actions/cache@v6
         with:
           path: vendor
           key: composer-vendor-sa-v1-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-${{ hashFiles('composer.lock') }}
 
+
       - name: Install analysis tools
-        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0'
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0')
         env:
           GLOBAL_TOOLS_CACHE_HIT: ${{ steps.cache-global-tools.outputs.cache-hit }}
           GLOBAL_COMPOSER_HOME: ${{ steps.composer-cache-dir.outputs.global_home }}
@@ -448,9 +430,10 @@ jobs:
             composer global require "${packages[@]}" --no-interaction --no-progress
           fi
 
+
       - name: Install project dependencies for static analysis
         id: install-deps
-        if: steps.changed-files.outputs.php_count != '0' && (steps.changed-files.outputs.is_standalone_module_repo != 'true' || (steps.changed-files.outputs.standalone_phpstan_opt_in == 'true' && env.COMPOSER_AUTH_CONFIGURED == 'true' && hashFiles('composer.json') != ''))
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (steps.changed-files.outputs.php_count != '0' && (steps.changed-files.outputs.is_standalone_module_repo != 'true' || (steps.changed-files.outputs.standalone_phpstan_opt_in == 'true' && env.COMPOSER_AUTH_CONFIGURED == 'true' && hashFiles('composer.json') != '')))
         continue-on-error: true
         env:
           COMPOSER_AUTH: ${{ secrets.COMPOSER_AUTH }}
@@ -574,8 +557,9 @@ jobs:
           fi
           exit "$exit_code"
 
+
       - name: Register PHPCS standards
-        if: steps.changed-files.outputs.phpcs_count != '0'
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (steps.changed-files.outputs.phpcs_count != '0')
         run: |
           engine="${GITHUB_WORKSPACE}/.code-review-engine/phpcs"
           # The coding-standard installer already registered Magento2, its PHPCompatibility fork,
@@ -592,9 +576,10 @@ jobs:
             exit 1
           fi
 
+
       - name: PHP_CodeSniffer
         id: phpcs
-        if: steps.changed-files.outputs.phpcs_count != '0'
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (steps.changed-files.outputs.phpcs_count != '0')
         run: |
           set +e
           if [ "${{ inputs.stack }}" = "laravel" ]; then
@@ -621,9 +606,10 @@ jobs:
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           exit 0
 
+
       - name: Laravel Pint
         id: pint
-        if: inputs.stack == 'laravel' && steps.changed-files.outputs.phpcs_count != '0'
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (inputs.stack == 'laravel' && steps.changed-files.outputs.phpcs_count != '0')
         run: |
           set +e
           # Prefer the project's own Pint so CI matches what developers run locally, and
@@ -645,9 +631,10 @@ jobs:
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           exit 0
 
+
       - name: PHPStan
         id: phpstan
-        if: steps.changed-files.outputs.php_count != '0' && ((steps.changed-files.outputs.is_standalone_module_repo != 'true' && steps.install-deps.outcome != 'failure') || (steps.changed-files.outputs.is_standalone_module_repo == 'true' && steps.changed-files.outputs.standalone_phpstan_opt_in == 'true' && steps.install-deps.outcome == 'success' && steps.install-deps.outputs.autoload_present == 'true'))
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (steps.changed-files.outputs.php_count != '0' && ((steps.changed-files.outputs.is_standalone_module_repo != 'true' && steps.install-deps.outcome != 'failure') || (steps.changed-files.outputs.is_standalone_module_repo == 'true' && steps.changed-files.outputs.standalone_phpstan_opt_in == 'true' && steps.install-deps.outcome == 'success' && steps.install-deps.outputs.autoload_present == 'true')))
         run: |
           set +e
           GLOBAL_COMPOSER_HOME="$(composer global config home)"
@@ -802,9 +789,10 @@ jobs:
       # PHPMD stays magento-only. Its default rulesets fire heavily on idiomatic Laravel
       # (short closures, fluent builders, framework base classes), and Laravel repos are
       # already covered by Pint for style and PHPStan for correctness.
+
       - name: PHP Mess Detector
         id: phpmd
-        if: inputs.stack != 'laravel' && steps.changed-files.outputs.php_count != '0'
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (inputs.stack != 'laravel' && steps.changed-files.outputs.php_count != '0')
         run: |
           set +e
           PHPMD_BIN="phpmd"
@@ -867,9 +855,10 @@ jobs:
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           exit 0
 
+
       - name: Composer audit
         id: composer-audit
-        if: steps.changed-files.outputs.composer_lock_changed == 'true'
+        if: inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && (steps.changed-files.outputs.composer_lock_changed == 'true')
         env:
           # Same PR base commit the rest of this workflow already uses (module
           # registration and AI review). review.yml does not git-diff; this SHA
@@ -981,15 +970,10 @@ jobs:
           fi
           exit 0
 
-      - name: Setup Node.js
-        if: always() && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true')
-        uses: actions/setup-node@v7
-        with:
-          node-version: '26'
 
       - name: Publish static-analysis findings
         id: static-report
-        if: always() && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true')
+        if: always() && !cancelled() && inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && ((steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true'))
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPO_OWNER: ${{ github.repository_owner }}
@@ -1013,8 +997,11 @@ jobs:
           COMPOSER_AUDIT_BASELINE_PATH: ${{ github.workspace }}/composer-audit-baseline.json
         run: node .code-review-engine/actions/claude-reviewer/src/static-analysis-report.js
 
+
       - name: Fail on static-analysis findings
-        if: always() && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true')
+        continue-on-error: true
+        id: static-analysis-fail
+        if: always() && !cancelled() && inputs.enable-static-analysis == true && steps.plan.outputs.run_heavy == 'true' && ((steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true'))
         run: |
           if [ "${{ steps.static-report.outputs.has_findings }}" = "true" ]; then
             echo "Static analysis found ${{ steps.static-report.outputs.total_findings }} issue(s)."
@@ -1077,19 +1064,12 @@ jobs:
             exit 1
           fi
 
-  # ─────────────────────────────────────────
-  # Layer 2 — AI Review (skips gracefully if no API key)
-  # ─────────────────────────────────────────
-  ai-review:
-    name: AI Reviewer
-    runs-on: ubuntu-latest
-    if: inputs.enable-ai-review == true
-    permissions:
-      pull-requests: write
-      contents: read
-
-    steps:
+      # ─────────────────────────────────────────
+      # Layer 2 — AI Review (skips gracefully if no API key)
+      # ─────────────────────────────────────────
       - name: Check AI provider configuration
+        continue-on-error: true
+        if: steps.plan.outputs.run_heavy == 'true' && inputs.enable-ai-review == true
         id: claude-config
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -1101,28 +1081,17 @@ jobs:
             echo "AI provider configuration is present."
           fi
 
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Checkout review engine
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .code-review-engine
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '26'
 
       - name: Install reviewer dependencies
+        if: steps.plan.outputs.run_heavy == 'true' && inputs.enable-ai-review == true && steps.claude-config.outcome == 'success'
+        continue-on-error: true
         working-directory: .code-review-engine/actions/claude-reviewer
         run: npm ci
 
       - name: Run AI Reviewer
+        continue-on-error: true
+        id: ai-review
+        if: steps.plan.outputs.run_heavy == 'true' && inputs.enable-ai-review == true && steps.claude-config.outcome == 'success'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -1148,48 +1117,45 @@ jobs:
           CONFIG_PATH: ${{ github.workspace }}/.code-review-engine/config
         run: node .code-review-engine/actions/claude-reviewer/src/index.js
 
-  # ─────────────────────────────────────────
-  # Layer 3 — Tests (opt-in per project)
-  # ─────────────────────────────────────────
-  tests:
-    name: PHPUnit Tests
-    runs-on: ubuntu-latest
-    if: inputs.enable-tests == true
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup PHP
+      # ─────────────────────────────────────────
+      # Layer 3 — Tests (opt-in per project)
+      # ─────────────────────────────────────────
+      - name: Setup PHP for tests
+        if: steps.plan.outputs.run_heavy == 'true' && inputs.enable-tests == true
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ inputs.php-version }}
           tools: composer
 
-      - name: Get Composer cache directory
-        id: composer-cache-dir
+
+      - name: Get Composer cache directory for tests
+        if: steps.plan.outputs.run_heavy == 'true' && inputs.enable-tests == true
+        id: composer-cache-dir-tests
         run: echo "dir=$(composer config --global cache-dir)" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Composer downloads
+
+      - name: Cache Composer downloads for tests
+        if: steps.plan.outputs.run_heavy == 'true' && inputs.enable-tests == true
         uses: actions/cache@v6
         with:
-          path: ${{ steps.composer-cache-dir.outputs.dir }}
+          path: ${{ steps.composer-cache-dir-tests.outputs.dir }}
           key: composer-tests-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-${{ hashFiles('composer.lock', 'composer.json') }}
           restore-keys: |
             composer-tests-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-
             composer-tests-${{ runner.os }}-php${{ inputs.php-version }}-
 
+
       - name: Cache project vendor (tests)
         id: cache-vendor-tests
-        if: hashFiles('composer.lock') != ''
+        if: steps.plan.outputs.run_heavy == 'true' && inputs.enable-tests == true && hashFiles('composer.lock') != ''
         uses: actions/cache@v6
         with:
           path: vendor
           key: composer-vendor-tests-v1-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-${{ hashFiles('composer.lock') }}
 
+
       - name: Install dependencies
+        if: steps.plan.outputs.run_heavy == 'true' && inputs.enable-tests == true
         env:
           COMPOSER_AUTH: ${{ secrets.COMPOSER_AUTH }}
         run: |
@@ -1202,70 +1168,33 @@ jobs:
           # extract when the cached packages are already present.
           composer install --no-interaction --prefer-dist --no-progress
 
+
       - name: Run tests
+        continue-on-error: true
+        id: tests
+        if: steps.plan.outputs.run_heavy == 'true' && inputs.enable-tests == true
         run: ${{ inputs.test-command }}
 
-  # ─────────────────────────────────────────
-  # Layer 4 — Auto-merge gate
-  # Waits only on layers that are actually enabled for this project
-  # ─────────────────────────────────────────
-  # Drafts are excluded from the event when it already says so. A pull request
-  # that is closed, returned to draft, relabeled, or pushed to after the run
-  # starts is skipped by the live recheck in the gate step. The event payload
-  # is frozen at workflow start and cannot see those changes (ZNK-6, ZNK-13).
-  auto-merge-gate:
-    name: Auto-merge Gate
-    runs-on: ubuntu-latest
-    needs: [pr-validation, module-registration, content-policy, static-analysis, ai-review, tests]
-    if: |
-      always() &&
-      github.event.pull_request.draft != true &&
-      (
-        (inputs.enable-pr-validation == true && needs.pr-validation.result == 'success') ||
-        (inputs.enable-pr-validation != true && needs.pr-validation.result == 'skipped')
-      ) &&
-      (
-        (inputs.enable-module-registration == true && needs.module-registration.result == 'success') ||
-        (inputs.enable-module-registration != true && needs.module-registration.result == 'skipped')
-      ) &&
-      (
-        (inputs.forbidden-content-patterns != '' && needs.content-policy.result == 'success') ||
-        (inputs.forbidden-content-patterns == '' && needs.content-policy.result == 'skipped')
-      ) &&
-      (
-        (inputs.enable-static-analysis == true && needs.static-analysis.result == 'success') ||
-        (inputs.enable-static-analysis != true && needs.static-analysis.result == 'skipped')
-      ) &&
-      (
-        (inputs.enable-ai-review == true && needs.ai-review.result == 'success') ||
-        (inputs.enable-ai-review != true && needs.ai-review.result == 'skipped')
-      ) &&
-      (
-        (inputs.enable-tests == true && needs.tests.result == 'success') ||
-        (inputs.enable-tests != true && needs.tests.result == 'skipped')
-      )
-    permissions:
-      pull-requests: write
-      contents: write
-
-    steps:
+      # ─────────────────────────────────────────
+      # Layer 4 — Auto-merge gate
+      # Drafts are excluded from the event when it already says so. A pull request
+      # that is closed, returned to draft, relabeled, or pushed to after the run
+      # starts is skipped by the live recheck in the gate step. The event payload
+      # is frozen at workflow start and cannot see those changes (ZNK-6, ZNK-13).
+      # When ready_for_review finds that this head SHA already passed, heavy
+      # checks are skipped and this gate still approves and enables auto-merge.
+      # ─────────────────────────────────────────
       - name: Mint GitHub App token
+        if: success() && github.event.pull_request.draft != true && steps.plan.outputs.run_auto_merge == 'true' && (steps.pr-validation.outcome == 'success' || steps.pr-validation.outcome == 'skipped') && (steps.module-registration.outcome == 'success' || steps.module-registration.outcome == 'skipped') && (steps.content-policy.outcome == 'success' || steps.content-policy.outcome == 'skipped') && ((steps.plan.outputs.heavy_already_passed == 'true') || ((steps.static-analysis-fail.outcome == 'success' || steps.static-analysis-fail.outcome == 'skipped') && (inputs.enable-ai-review != true || (steps.claude-config.outcome == 'success' && steps.ai-review.outcome == 'success')) && (inputs.enable-tests != true || steps.tests.outcome == 'success')))
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.AUTOMERGE_APP_ID }}
           private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
 
-      - name: Checkout review engine
-        uses: actions/checkout@v7
-        with:
-          # Same commit as this workflow file. Checking out main would run a
-          # different gate script than the workflow that called it.
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .code-review-engine
 
       - name: Enable auto-merge
+        if: success() && github.event.pull_request.draft != true && steps.plan.outputs.run_auto_merge == 'true' && (steps.pr-validation.outcome == 'success' || steps.pr-validation.outcome == 'skipped') && (steps.module-registration.outcome == 'success' || steps.module-registration.outcome == 'skipped') && (steps.content-policy.outcome == 'success' || steps.content-policy.outcome == 'skipped') && ((steps.plan.outputs.heavy_already_passed == 'true') || ((steps.static-analysis-fail.outcome == 'success' || steps.static-analysis-fail.outcome == 'skipped') && (inputs.enable-ai-review != true || (steps.claude-config.outcome == 'success' && steps.ai-review.outcome == 'success')) && (inputs.enable-tests != true || steps.tests.outcome == 'success')))
         uses: actions/github-script@v9
         env:
           SKIP_UPDATE_BRANCH_BASES: ${{ inputs.skip-update-branch-bases }}
@@ -1278,3 +1207,25 @@ jobs:
           script: |
             const { runAutoMergeGate } = require('./.code-review-engine/actions/claude-reviewer/src/auto-merge-gate.js');
             await runAutoMergeGate({ github, context, core });
+
+      - name: Fail if any review check failed
+        if: always() && !cancelled()
+        run: |
+          failed=0
+          check() {
+            local name="$1" outcome="$2"
+            if [ "$outcome" = "failure" ]; then
+              echo "$name failed."
+              failed=1
+            fi
+          }
+          check "PR Conventions" "${{ steps.pr-validation.outcome }}"
+          check "Magento Module Registration" "${{ steps.module-registration.outcome }}"
+          check "Content Policy" "${{ steps.content-policy.outcome }}"
+          check "Static Analysis" "${{ steps.static-analysis-fail.outcome }}"
+          check "AI Reviewer" "${{ steps.claude-config.outcome }}"
+          check "AI Reviewer" "${{ steps.ai-review.outcome }}"
+          check "PHPUnit Tests" "${{ steps.tests.outcome }}"
+          if [ "$failed" = "1" ]; then
+            exit 1
+          fi

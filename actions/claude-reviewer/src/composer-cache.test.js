@@ -10,12 +10,10 @@ function reviewWorkflow() {
   );
 }
 
-function jobBlock(workflow, jobId) {
-  const start = workflow.indexOf(`\n  ${jobId}:\n`);
-  assert.notEqual(start, -1, `missing job ${jobId}`);
-  const rest = workflow.slice(start + 1);
-  const next = rest.search(/\n  [a-z0-9-]+:\n/);
-  return next === -1 ? rest : rest.slice(0, next);
+function reviewJob(workflow) {
+  const start = workflow.indexOf('\n  review:\n');
+  assert.notEqual(start, -1, 'missing job review');
+  return workflow.slice(start);
 }
 
 function stepBlock(job, stepName) {
@@ -27,10 +25,9 @@ function stepBlock(job, stepName) {
 
 test('Composer download cache keys include composer.json in static-analysis and tests', () => {
   const workflow = reviewWorkflow();
-  const staticAnalysis = jobBlock(workflow, 'static-analysis');
-  const tests = jobBlock(workflow, 'tests');
-  const staticCache = stepBlock(staticAnalysis, 'Cache Composer downloads');
-  const testsCache = stepBlock(tests, 'Cache Composer downloads');
+  const review = reviewJob(workflow);
+  const staticCache = stepBlock(review, 'Cache Composer downloads');
+  const testsCache = stepBlock(review, 'Cache Composer downloads for tests');
 
   assert.match(staticCache, /hashFiles\('composer\.lock', 'composer\.json'\)/);
   assert.doesNotMatch(staticCache, /hashFiles\('composer\.lock'\)\s*$/m);
@@ -43,17 +40,17 @@ test('Composer download cache keys include composer.json in static-analysis and 
 });
 
 test('tests job caches Composer downloads and project vendor', () => {
-  const tests = jobBlock(reviewWorkflow(), 'tests');
-  const cacheDir = stepBlock(tests, 'Get Composer cache directory');
-  const downloads = stepBlock(tests, 'Cache Composer downloads');
+  const tests = reviewJob(reviewWorkflow());
+  const cacheDir = stepBlock(tests, 'Get Composer cache directory for tests');
+  const downloads = stepBlock(tests, 'Cache Composer downloads for tests');
   const vendor = stepBlock(tests, 'Cache project vendor (tests)');
   const install = stepBlock(tests, 'Install dependencies');
 
   assert.match(cacheDir, /composer config --global cache-dir/);
   assert.match(downloads, /uses: actions\/cache@v6/);
-  assert.match(downloads, /path: \$\{\{ steps\.composer-cache-dir\.outputs\.dir \}\}/);
+  assert.match(downloads, /path: \$\{\{ steps\.composer-cache-dir-tests\.outputs\.dir \}\}/);
   assert.match(vendor, /uses: actions\/cache@v6/);
-  assert.match(vendor, /if: hashFiles\('composer\.lock'\) != ''/);
+  assert.match(vendor, /hashFiles\('composer\.lock'\) != ''/);
   assert.match(vendor, /path: vendor/);
   assert.match(
     vendor,
@@ -66,7 +63,7 @@ test('tests job caches Composer downloads and project vendor', () => {
 });
 
 test('static-analysis caches global tools without auth.json or config.json', () => {
-  const staticAnalysis = jobBlock(reviewWorkflow(), 'static-analysis');
+  const staticAnalysis = reviewJob(reviewWorkflow());
   const cacheDir = stepBlock(staticAnalysis, 'Get Composer cache directory');
   const toolsCache = stepBlock(staticAnalysis, 'Cache global analysis tools');
   const installTools = stepBlock(staticAnalysis, 'Install analysis tools');
@@ -97,12 +94,12 @@ test('static-analysis caches global tools without auth.json or config.json', () 
 
 test('vendor caches use distinct sa and tests prefixes and no restore-keys', () => {
   const workflow = reviewWorkflow();
-  const staticVendor = stepBlock(jobBlock(workflow, 'static-analysis'), 'Cache project vendor (static analysis)');
-  const testsVendor = stepBlock(jobBlock(workflow, 'tests'), 'Cache project vendor (tests)');
+  const staticVendor = stepBlock(reviewJob(workflow), 'Cache project vendor (static analysis)');
+  const testsVendor = stepBlock(reviewJob(workflow), 'Cache project vendor (tests)');
 
   assert.match(
     staticVendor,
-    /if: steps\.changed-files\.outputs\.php_count != '0' && steps\.changed-files\.outputs\.is_standalone_module_repo != 'true' && hashFiles\('composer\.lock'\) != ''/
+    /steps\.changed-files\.outputs\.php_count != '0' && steps\.changed-files\.outputs\.is_standalone_module_repo != 'true' && hashFiles\('composer\.lock'\) != ''/
   );
   assert.match(staticVendor, /path: vendor/);
   assert.match(
@@ -123,7 +120,7 @@ test('vendor caches use distinct sa and tests prefixes and no restore-keys', () 
 
 test('install-deps emits autoload_present=true on vendor cache hit', () => {
   const install = stepBlock(
-    jobBlock(reviewWorkflow(), 'static-analysis'),
+    reviewJob(reviewWorkflow()),
     'Install project dependencies for static analysis'
   );
 

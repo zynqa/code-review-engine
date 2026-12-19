@@ -112,8 +112,8 @@ test('standalone Magento module without phpstan.neon and enable-standalone-phpst
     phpstan,
     /is_standalone_module_repo == 'true' && steps\.changed-files\.outputs\.standalone_phpstan_opt_in == 'true' && steps\.install-deps\.outcome == 'success'/
   );
-  assert.match(phpcs, /if: steps\.changed-files\.outputs\.phpcs_count != '0'/);
-  assert.match(phpmd, /if: inputs\.stack != 'laravel' && steps\.changed-files\.outputs\.php_count != '0'/);
+  assert.match(phpcs, /steps\.changed-files\.outputs\.phpcs_count != '0'/);
+  assert.match(phpmd, /inputs\.stack != 'laravel' && steps\.changed-files\.outputs\.php_count != '0'/);
   assert.match(report, /STANDALONE_PHPSTAN_OPT_IN: \$\{\{ steps\.changed-files\.outputs\.standalone_phpstan_opt_in \}\}/);
   assert.match(report, /DEPS_INSTALL_OUTCOME: \$\{\{ steps\.install-deps\.outcome \}\}/);
   assert.match(
@@ -155,7 +155,7 @@ test('non-standalone Magento and Laravel apps keep the existing dependency boots
 
   assert.match(
     install,
-    /if: steps\.changed-files\.outputs\.php_count != '0' && \(steps\.changed-files\.outputs\.is_standalone_module_repo != 'true' \|\|/
+    /steps\.changed-files\.outputs\.php_count != '0' && \(steps\.changed-files\.outputs\.is_standalone_module_repo != 'true' \|\|/
   );
   assert.match(
     phpstan,
@@ -165,6 +165,7 @@ test('non-standalone Magento and Laravel apps keep the existing dependency boots
     vendorCache,
     /is_standalone_module_repo != 'true' && hashFiles\('composer\.lock'\) != ''/
   );
+  assert.match(vendorCache, /enable-static-analysis == true/);
   assert.doesNotMatch(install, /inputs\.enable-standalone-phpstan/);
   assert.doesNotMatch(phpstan, /inputs\.enable-standalone-phpstan/);
 });
