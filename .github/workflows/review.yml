@@ -125,8 +125,8 @@ jobs:
       - name: Checkout review engine
         uses: actions/checkout@v7
         with:
-          repository: zynqa/code-review-engine
-          ref: main
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .code-review-engine
 
       - name: Setup Node.js
@@ -163,8 +163,8 @@ jobs:
       - name: Checkout review engine
         uses: actions/checkout@v7
         with:
-          repository: zynqa/code-review-engine
-          ref: main
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .code-review-engine
 
       - name: Setup Node.js
@@ -194,8 +194,8 @@ jobs:
       - name: Checkout review engine
         uses: actions/checkout@v7
         with:
-          repository: zynqa/code-review-engine
-          ref: main
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .code-review-engine
 
       - name: Setup Node.js
@@ -280,12 +280,24 @@ jobs:
               : phpcsFiles
               .filter(isRuntimeAnalysisTarget);
 
-            core.setOutput('phpcs_paths', phpcsFiles.join(' '));
+            const composerLockChanged = files.some((file) =>
+              file.filename === 'composer.lock' && eligibleStatuses.has(file.status)
+            );
+
+            // NUL-separated lists keep spaces and shell metacharacters inside one path.
+            // Later steps read these files; they do not interpolate the names into the script.
+            const runnerTemp = process.env.RUNNER_TEMP || process.env.GITHUB_WORKSPACE;
+            const writeList = (name, paths) => {
+              const body = paths.length ? `${paths.join('\0')}\0` : '';
+              fs.writeFileSync(`${runnerTemp}/${name}`, body);
+            };
+            writeList('phpcs-files.bin', phpcsFiles);
+            writeList('php-files.bin', phpFiles);
+
             core.setOutput('phpcs_count', String(phpcsFiles.length));
-            core.setOutput('php_paths', phpFiles.join(' '));
-            core.setOutput('php_paths_csv', phpFiles.join(','));
             core.setOutput('php_count', String(phpFiles.length));
             core.setOutput('is_standalone_module_repo', isStandaloneModuleRepo ? 'true' : 'false');
+            core.setOutput('composer_lock_changed', composerLockChanged ? 'true' : 'false');
 
             console.log(`PHPCS targets: ${phpcsFiles.length}`);
             console.log(`PHPStan/PHPMD targets: ${phpFiles.length}`);
@@ -294,19 +306,34 @@ jobs:
             }
 
       - name: Checkout review engine
-        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0'
+        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true'
         uses: actions/checkout@v7
         with:
-          repository: zynqa/code-review-engine
-          ref: main
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .code-review-engine
 
       - name: Setup PHP
-        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0'
+        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true'
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ inputs.php-version }}
           tools: composer
+
+      - name: Resolve Composer cache directory
+        id: composer-cache-dir
+        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true'
+        run: echo "dir=$(composer config --global cache-dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer downloads
+        if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.composer-cache-dir.outputs.dir }}
+          key: composer-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-${{ hashFiles('composer.lock') }}
+          restore-keys: |
+            composer-${{ runner.os }}-php${{ inputs.php-version }}-${{ inputs.stack }}-
+            composer-${{ runner.os }}-php${{ inputs.php-version }}-
 
       - name: Install analysis tools
         if: steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0'
@@ -401,12 +428,17 @@ jobs:
             extensions="php,phtml"
           fi
 
+          # shellcheck source=/dev/null
+          source .code-review-engine/scripts/load-changed-files.sh
+          phpcs_files=()
+          load_nul_list "${RUNNER_TEMP}/phpcs-files.bin" phpcs_files
+
           phpcs --standard="$standard" \
                 --extensions="$extensions" \
                 --runtime-set testVersion "${{ inputs.php-version }}" \
                 --report=json \
                 --report-file=phpcs-report.json \
-                ${{ steps.changed-files.outputs.phpcs_paths }}
+                "${phpcs_files[@]}"
           exit_code=$?
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           exit 0
@@ -425,7 +457,12 @@ jobs:
             PINT_BIN="pint"
           fi
 
-          "$PINT_BIN" --test ${{ steps.changed-files.outputs.phpcs_paths }}
+          # shellcheck source=/dev/null
+          source .code-review-engine/scripts/load-changed-files.sh
+          phpcs_files=()
+          load_nul_list "${RUNNER_TEMP}/phpcs-files.bin" phpcs_files
+
+          "$PINT_BIN" --test "${phpcs_files[@]}"
           exit_code=$?
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           exit 0
@@ -449,7 +486,11 @@ jobs:
           # cascades, because this workflow often cannot install a full Magento graph.
           # bitexpert/phpstan-magento is added only when vendor/magento/framework is present.
           level_args=(--level=6)
-          analysis_paths="${{ steps.changed-files.outputs.php_paths }}"
+          use_config_paths=0
+          # shellcheck source=/dev/null
+          source .code-review-engine/scripts/load-changed-files.sh
+          php_files=()
+          load_nul_list "${RUNNER_TEMP}/php-files.bin" php_files
 
           if [ "${{ inputs.stack }}" = "laravel" ]; then
             for config in phpstan.neon phpstan.neon.dist phpstan.dist.neon; do
@@ -461,11 +502,43 @@ jobs:
                 # a Laravel repo that scopes PHPStan to app/ would otherwise be told about
                 # Pest and Mockery magic in tests/ the moment a test file changed. Running
                 # the configured scope also makes CI agree with what developers run locally.
-                analysis_paths=""
+                use_config_paths=1
                 echo "Using PHPStan configuration $config and the paths it declares"
                 break
               fi
             done
+
+            # Inject Larastan only when Laravel is installed, the project does not already
+            # include it, and PHPStan 2 plus the installed Laravel version can load Larastan 3.
+            # A failed install or an older Laravel/PHPStan leaves the analysis unchanged.
+            larastan_plan="$(STACK=laravel PHPSTAN_BIN="$PHPSTAN_BIN" PROJECT_DIR="$PWD" \
+              bash .code-review-engine/scripts/prepare-laravel-phpstan.sh || true)"
+            larastan_action="$(printf '%s\n' "$larastan_plan" | sed -n 's/^action=//p')"
+            larastan_reason="$(printf '%s\n' "$larastan_plan" | sed -n 's/^reason=//p')"
+            larastan_extension="$(printf '%s\n' "$larastan_plan" | sed -n 's/^extension=//p')"
+            echo "Larastan: ${larastan_action:-keep} (${larastan_reason:-no decision})"
+            if [ "$larastan_action" = "inject" ] && [ -n "$larastan_extension" ]; then
+              generated="${RUNNER_TEMP}/zynqa-larastan.neon"
+              {
+                echo "includes:"
+                if [ "$use_config_paths" = "1" ]; then
+                  for config in phpstan.neon phpstan.neon.dist phpstan.dist.neon; do
+                    if [ -f "$config" ]; then
+                      echo "    - $config"
+                      break
+                    fi
+                  done
+                fi
+                echo "    - $larastan_extension"
+              } > "$generated"
+              if [ "$use_config_paths" = "1" ]; then
+                level_args=(--configuration="$generated")
+              else
+                level_args=(--configuration="$generated" --level=6)
+              fi
+              # The extension classes live in the global Composer autoloader.
+              PHPSTAN_BIN="$(composer global config home)/vendor/bin/phpstan"
+            fi
           elif [ -f vendor/magento/framework/composer.json ]; then
             extension="$(composer global config home)/vendor/bitexpert/phpstan-magento/extension.neon"
             if [ -f "$extension" ]; then
@@ -492,11 +565,18 @@ jobs:
             fi
           fi
 
-          "$PHPSTAN_BIN" analyse \
-            "${level_args[@]}" \
-            --no-progress \
-            --error-format=json \
-            $analysis_paths > phpstan-report.json
+          if [ "$use_config_paths" = "1" ]; then
+            "$PHPSTAN_BIN" analyse \
+              "${level_args[@]}" \
+              --no-progress \
+              --error-format=json > phpstan-report.json
+          else
+            "$PHPSTAN_BIN" analyse \
+              "${level_args[@]}" \
+              --no-progress \
+              --error-format=json \
+              "${php_files[@]}" > phpstan-report.json
+          fi
           exit_code=$?
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           exit 0
@@ -518,30 +598,84 @@ jobs:
           # vendors PHPMD 2 keeps working through config/phpmd2.xml. The rules themselves
           # are the high-signal set: no naming, controversial, static-access, or unused
           # formal parameters, which are noise on Magento plugins and models.
+          # shellcheck source=/dev/null
+          source .code-review-engine/scripts/load-changed-files.sh
+          php_files=()
+          load_nul_list "${RUNNER_TEMP}/php-files.bin" php_files
+
           version="$("$PHPMD_BIN" --version 2>&1 || true)"
           if printf '%s' "$version" | grep -Eq 'PHPMD 3| 3\.'; then
             "$PHPMD_BIN" analyze --no-progress --format=xml \
               --reportfile-xml=phpmd-report.xml \
               --ruleset="${GITHUB_WORKSPACE}/.code-review-engine/config/phpmd.xml" \
-              ${{ steps.changed-files.outputs.php_paths }}
+              "${php_files[@]}"
           else
-            "$PHPMD_BIN" "${{ steps.changed-files.outputs.php_paths_csv }}" xml \
-              "${GITHUB_WORKSPACE}/.code-review-engine/config/phpmd2.xml" \
-              --reportfile phpmd-report.xml
+            # PHPMD 2 takes one comma-separated argument. A comma inside a filename cannot
+            # be represented there, so those files are analysed one at a time and merged.
+            comma_in_name=0
+            for php_file in "${php_files[@]}"; do
+              case "$php_file" in
+                *,*) comma_in_name=1 ;;
+              esac
+            done
+            if [ "$comma_in_name" = "0" ]; then
+              csv=""
+              for php_file in "${php_files[@]}"; do
+                if [ -n "$csv" ]; then
+                  csv="${csv},"
+                fi
+                csv="${csv}${php_file}"
+              done
+              "$PHPMD_BIN" "$csv" xml \
+                "${GITHUB_WORKSPACE}/.code-review-engine/config/phpmd2.xml" \
+                --reportfile phpmd-report.xml
+            else
+              printf '%s\n' '<?xml version="1.0"?><pmd>' > phpmd-report.xml
+              for php_file in "${php_files[@]}"; do
+                part="$(mktemp)"
+                "$PHPMD_BIN" "$php_file" xml \
+                  "${GITHUB_WORKSPACE}/.code-review-engine/config/phpmd2.xml" \
+                  --reportfile "$part" || true
+                # Keep file elements only; the report parser reads those.
+                sed -n '/<file /,/<\/file>/p' "$part" >> phpmd-report.xml
+                rm -f "$part"
+              done
+              printf '%s\n' '</pmd>' >> phpmd-report.xml
+            fi
           fi
           exit_code=$?
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           exit 0
 
+      - name: Composer audit
+        id: composer-audit
+        if: steps.changed-files.outputs.composer_lock_changed == 'true'
+        run: |
+          set +e
+          # --abandoned=report records abandoned packages without failing the audit by itself.
+          # Security advisories are the findings that fail the job, via the report step.
+          if [ ! -f composer.lock ]; then
+            printf '%s\n' '{"unavailable":true,"reason":"composer.lock is not on disk"}' > composer-audit.json
+            exit 0
+          fi
+
+          composer audit --locked --abandoned=report --format=json > composer-audit.json 2> composer-audit.err
+          if ! php -r '$raw = stream_get_contents(STDIN); exit(json_decode($raw) === null ? 1 : 0);' < composer-audit.json; then
+            echo "Composer audit did not return JSON. The check continues without failing on this."
+            cat composer-audit.err || true
+            printf '%s\n' '{"unavailable":true,"reason":"composer audit did not return JSON, often because the advisory service was unreachable"}' > composer-audit.json
+          fi
+          exit 0
+
       - name: Setup Node.js
-        if: always() && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0')
+        if: always() && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true')
         uses: actions/setup-node@v7
         with:
           node-version: '26'
 
       - name: Publish static-analysis findings
         id: static-report
-        if: always() && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0')
+        if: always() && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true')
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPO_OWNER: ${{ github.repository_owner }}
@@ -553,7 +687,7 @@ jobs:
         run: node .code-review-engine/actions/claude-reviewer/src/static-analysis-report.js
 
       - name: Fail on static-analysis findings
-        if: always() && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0')
+        if: always() && (steps.changed-files.outputs.phpcs_count != '0' || steps.changed-files.outputs.php_count != '0' || steps.changed-files.outputs.composer_lock_changed == 'true')
         run: |
           if [ "${{ steps.static-report.outputs.has_findings }}" = "true" ]; then
             echo "Static analysis found ${{ steps.static-report.outputs.total_findings }} issue(s)."
@@ -622,8 +756,8 @@ jobs:
       - name: Checkout review engine
         uses: actions/checkout@v7
         with:
-          repository: zynqa/code-review-engine
-          ref: main
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .code-review-engine
 
       - name: Setup Node.js

@@ -1,6 +1,6 @@
 # Zynqa Code Review Engine
 
-Reusable GitHub Actions review engine for Zynqa Magento repositories.
+Reusable GitHub Actions review engine for Zynqa Magento and Laravel repositories.
 
 The engine combines deterministic validation, PR-scoped static analysis, optional AI review, and automatic merge handling in a single reusable workflow.
 
@@ -40,7 +40,13 @@ This check is usually enabled for Magento application repos and disabled for sta
 
 ### Static analysis
 
-Runs only against files changed in the PR, not the whole repository.
+Runs only against files changed in the PR, not the whole repository. Changed paths are written as NUL-separated lists and passed as separate arguments, so spaces and shell metacharacters in filenames cannot change the command.
+
+Composer downloads are cached with `actions/cache` using the OS, PHP version, stack, and `composer.lock` hash. A missing lockfile still restores the nearest cache for that OS and PHP version.
+
+When `composer.lock` is added or modified and the file is present, the job runs `composer audit --locked --abandoned=report --format=json`. Security advisories are reported on `composer.lock` and fail the check. Abandoned packages are listed in the summary and do not fail the check. If Composer does not return JSON, including when the advisory service is unreachable, the summary says the audit did not run and the check does not fail for that reason.
+
+Laravel analysis includes Larastan only when `vendor/laravel/framework` is installed, the project does not already depend on `larastan/larastan` or `nunomaduro/larastan`, PHPStan is 2.x, and Laravel is 11.44.2+, 12.4.1+, or 13.x. If those constraints do not match, or the Larastan install fails, the job continues with plain PHPStan and the project's own config.
 
 Tools, installed by the workflow when the project does not already vendor them:
 
@@ -137,16 +143,24 @@ jobs:
 
 | Input | Default | Purpose |
 |---|---|---|
-| `magento-version` | `2.4.7` | Passed to the reviewer so AI guidance matches the target Magento version |
+| `stack` | `magento` | `magento` or `laravel`. Selects the PHPCS standard, formatter, and AI persona |
+| `php-version` | `8.2` | PHP version for static analysis and tests |
+| `magento-version` | `2.4.7` | Passed to the reviewer so AI guidance matches the target Magento version. Ignored when `stack` is not `magento` |
 | `strict-mode` | `false` | Enables stricter AI review behavior |
 | `jira-project-key` | `''` | Used for Jira ticket extraction and PR convention checks |
+| `allowed-jira-project-keys` | `''` | Comma-separated extra Jira project keys accepted by PR validation |
 | `enable-pr-validation` | `false` | Enforces PR title, branch, description, and commit conventions |
+| `forbidden-content-patterns` | `''` | Newline-separated content policy patterns, `Label::regex` or a bare regex |
+| `content-policy-allowed-terms` | `''` | Terms ignored by the content policy check |
 | `enable-auto-approval` | `false` | Allows `github-actions[bot]` to approve the PR before merge |
 | `blocking-labels` | `do not merge,do-not-merge,wip` | Case-insensitive labels that stop auto-merge. Replaces the default list. A blank value keeps the defaults |
 | `enable-module-registration` | `true` | Validates Magento module registration consistency |
-| `enable-static-analysis` | `true` | Runs PHPCS, PHPStan, and PHPMD on changed files |
+| `enable-static-analysis` | `true` | Runs PHPCS, PHPStan, PHPMD, and Composer audit on the relevant changed files |
 | `enable-ai-review` | `true` | Runs Claude AI review |
-| `enable-tests` | `false` | Runs PHPUnit tests |
+| `enable-tests` | `false` | Runs the test command |
+| `test-command` | `vendor/bin/phpunit --testsuite unit` | Command run by the tests job. Laravel repos typically pass a Pest command |
+| `skip-update-branch-bases` | `''` | Base branches whose PRs are merged without first merging the base into the head branch |
+| `ai-provider` | `anthropic` | AI backend for the review job |
 
 ## Secrets
 
@@ -177,6 +191,24 @@ with:
   enable-static-analysis: true
   enable-ai-review: false
   enable-tests: false
+```
+
+### Laravel repository
+
+Typical settings:
+
+```yaml
+with:
+  stack: "laravel"
+  php-version: "8.3"
+  jira-project-key: "PROJ"
+  enable-pr-validation: true
+  enable-auto-approval: true
+  enable-module-registration: false
+  enable-static-analysis: true
+  enable-ai-review: false
+  enable-tests: false
+  test-command: "vendor/bin/pest"
 ```
 
 ### Standalone Magento module repository
@@ -222,7 +254,7 @@ code-review-engine/
 
 ## Operational Notes
 
-- Consumer repositories using `@main` pick up engine changes automatically, including the auto-merge state recheck. `blocking-labels` is optional; omitting it keeps the default label list. Repositories that pin a commit SHA or tag need to move that pin.
+- Consumer repositories using `@main` pick up engine changes automatically, including the auto-merge state recheck. `blocking-labels` is optional; omitting it keeps the default label list. Each job checks out the review engine at the workflow commit that was called, so a repository that pins a tag or commit SHA runs the matching scripts, sniffs, and config.
 - Repositories that open draft pull requests should add `ready_for_review` to the caller workflow's `pull_request` types. The gate does not merge a draft, and without that event it waits for a later `synchronize` or `edited` run. This is already how drafts behaved, because GitHub rejects merging them; the gate now skips those runs instead of failing.
 - Template changes still need to be copied into consumer repositories when new inputs are introduced.
 - `enable-auto-approval` requires repository settings that allow GitHub Actions to approve pull requests.

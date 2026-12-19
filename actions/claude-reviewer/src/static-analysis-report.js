@@ -132,6 +132,76 @@ function parsePhpmd(reportPath) {
   return findings;
 }
 
+function parseComposerAudit(reportPath) {
+  const empty = { findings: [], abandoned: [], unavailable: false, reason: '' };
+  if (!fs.existsSync(reportPath)) {
+    return empty;
+  }
+
+  const raw = fs.readFileSync(reportPath, 'utf8').trim();
+  if (!raw) {
+    return empty;
+  }
+
+  let report;
+  try {
+    report = JSON.parse(raw);
+  } catch (error) {
+    return {
+      findings: [],
+      abandoned: [],
+      unavailable: true,
+      reason: 'Composer audit output was not valid JSON.',
+    };
+  }
+
+  if (!report || report.unavailable) {
+    return {
+      findings: [],
+      abandoned: [],
+      unavailable: true,
+      reason: (report && report.reason) || 'Composer audit was unavailable.',
+    };
+  }
+
+  const findings = [];
+  const advisories = report.advisories && typeof report.advisories === 'object' ? report.advisories : {};
+  for (const [packageName, entries] of Object.entries(advisories)) {
+    const list = Array.isArray(entries) ? entries : [];
+    for (const advisory of list) {
+      const title = advisory.title || 'Security advisory';
+      const cve = advisory.cve ? ` ${advisory.cve}` : '';
+      const severity = advisory.severity ? ` [${advisory.severity}]` : '';
+      const link = advisory.link ? ` ${advisory.link}` : '';
+      findings.push({
+        tool: 'Composer Audit',
+        path: 'composer.lock',
+        line: 1,
+        message: `${packageName}: ${title}${cve}${severity}.${link}`.replace(/\.\s*$/, '.'),
+        rule: advisory.advisoryId || advisory.cve || 'Security advisory',
+        level: 'error',
+      });
+    }
+  }
+
+  const abandoned = [];
+  if (Array.isArray(report.abandoned)) {
+    for (const entry of report.abandoned) {
+      if (typeof entry === 'string') {
+        abandoned.push(entry);
+      } else if (entry && entry.package) {
+        abandoned.push(entry.replacement ? `${entry.package} (use ${entry.replacement})` : entry.package);
+      }
+    }
+  } else if (report.abandoned && typeof report.abandoned === 'object') {
+    for (const [packageName, replacement] of Object.entries(report.abandoned)) {
+      abandoned.push(replacement ? `${packageName} (use ${replacement})` : packageName);
+    }
+  }
+
+  return { findings, abandoned, unavailable: false, reason: '' };
+}
+
 function dedupeFindings(findings) {
   const seen = new Set();
   return findings.filter((finding) => {
@@ -156,7 +226,7 @@ function countByTool(findings) {
   }, {});
 }
 
-function buildSummary(findings, depsInstallOutcome) {
+function buildSummary(findings, depsInstallOutcome, audit = {}) {
   const toolCounts = countByTool(findings);
   const total = findings.length;
   const marker = '<!-- zynqa-static-analysis-summary -->';
@@ -168,6 +238,17 @@ function buildSummary(findings, depsInstallOutcome) {
       'Check the workflow logs for details. This commonly happens when a `require-dev` package ' +
       'includes a Composer plugin that is not in `config.allow-plugins`.\n';
     return body;
+  }
+
+  if (audit.unavailable) {
+    body += `:warning: Composer audit did not run: ${audit.reason || 'the advisory service was unavailable'}. ` +
+      'This does not fail the check.\n\n';
+  }
+
+  if (Array.isArray(audit.abandoned) && audit.abandoned.length > 0) {
+    body += 'Abandoned Composer packages (reported, not blocking):\n';
+    body += audit.abandoned.map((entry) => `- ${entry}`).join('\n');
+    body += '\n\n';
   }
 
   if (total === 0) {
@@ -428,16 +509,21 @@ async function main() {
   const reportsDir = process.env.STATIC_REPORTS_DIR || process.cwd();
   const depsInstallOutcome = process.env.DEPS_INSTALL_OUTCOME || '';
   const changedLinesByPath = await fetchChangedLinesByPath();
-  const findings = filterFindingsToChangedLines(dedupeFindings([
-    ...parsePhpcs(path.join(reportsDir, 'phpcs-report.json')),
-    ...parsePhpstan(path.join(reportsDir, 'phpstan-report.json')),
-    ...parsePhpmd(path.join(reportsDir, 'phpmd-report.xml')),
-  ]).filter((finding) => finding.path && finding.line), changedLinesByPath);
+  const audit = parseComposerAudit(path.join(reportsDir, 'composer-audit.json'));
+  const findings = [
+    ...filterFindingsToChangedLines(dedupeFindings([
+      ...parsePhpcs(path.join(reportsDir, 'phpcs-report.json')),
+      ...parsePhpstan(path.join(reportsDir, 'phpstan-report.json')),
+      ...parsePhpmd(path.join(reportsDir, 'phpmd-report.xml')),
+    ]).filter((finding) => finding.path && finding.line), changedLinesByPath),
+    // Lockfile advisories are about the dependency set, not a changed PHP line.
+    ...audit.findings,
+  ];
 
   findings.forEach(emitAnnotation);
   const inlineCommentsPosted = await postInlineComments(findings);
 
-  const summary = buildSummary(findings, depsInstallOutcome);
+  const summary = buildSummary(findings, depsInstallOutcome, audit);
   await upsertSummaryComment(summary);
 
   setOutput('total_findings', findings.length);
@@ -457,4 +543,6 @@ module.exports = {
   parsePhpcs,
   parsePhpstan,
   parsePhpmd,
+  parseComposerAudit,
+  buildSummary,
 };

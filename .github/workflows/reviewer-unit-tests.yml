@@ -81,3 +81,6 @@ jobs:
         env:
           RUN_TOOL_SMOKE: '1'
         run: bash phpcs/tests/run-sniff-tests.sh
+
+      - name: Test Laravel PHPStan helper and safe path lists
+        run: bash scripts/test-prepare-laravel-phpstan.sh

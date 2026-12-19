@@ -1,0 +1,20 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+test('review workflow checks out the engine at the called workflow commit', () => {
+  const workflow = fs.readFileSync(
+    path.join(__dirname, '../../../.github/workflows/review.yml'),
+    'utf8'
+  );
+
+  assert.doesNotMatch(workflow, /ref: main/);
+  assert.doesNotMatch(workflow, /repository: zynqa\/code-review-engine/);
+  assert.match(workflow, /repository: \$\{\{ job\.workflow_repository \}\}/);
+  assert.match(workflow, /ref: \$\{\{ job\.workflow_sha \}\}/);
+  assert.doesNotMatch(workflow, /steps\.changed-files\.outputs\.phpcs_paths/);
+  assert.doesNotMatch(workflow, /steps\.changed-files\.outputs\.php_paths/);
+  assert.match(workflow, /composer_lock_changed/);
+  assert.match(workflow, /actions\/cache@v6/);
+});
