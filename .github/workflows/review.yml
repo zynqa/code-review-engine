@@ -18,6 +18,11 @@ on:
         required: false
         default: '2.4.7'
         type: string
+      standalone-composer-repositories:
+        description: 'Comma-separated Composer repository URLs registered globally before standalone Magento module dependency bootstrap. Defaults to Magento Marketplace and the Zynqa Composer repository. Empty entries are skipped. A blank value skips extra repository configuration.'
+        required: false
+        default: 'https://repo.magento.com/,https://repo.zynqa.com/'
+        type: string
       strict-mode:
         description: 'Enable stricter review rules'
         required: false
@@ -237,6 +242,8 @@ jobs:
       - name: Collect changed files
         id: changed-files
         uses: actions/github-script@v9
+        env:
+          REVIEW_STACK: ${{ inputs.stack }}
         with:
           github-token: ${{ github.token }}
           script: |
@@ -252,7 +259,14 @@ jobs:
             if (fs.existsSync('composer.json') && !fs.existsSync('app/etc/config.php')) {
               try {
                 const composerJson = JSON.parse(fs.readFileSync('composer.json', 'utf8'));
-                isStandaloneModuleRepo = composerJson.type === 'magento2-module';
+                const reviewStack = process.env.REVIEW_STACK || '';
+                // magento2-module is the usual standalone module package type.
+                // Magento metapackages such as zynqa/module-eshop have no
+                // app/etc/config.php; treat them as standalone so a Composer
+                // install failure skips PHPStan instead of failing the gate.
+                isStandaloneModuleRepo =
+                  composerJson.type === 'magento2-module' ||
+                  (reviewStack === 'magento' && composerJson.type === 'metapackage');
               } catch (error) {
                 core.warning(`Could not parse composer.json to detect repository type: ${error.message}`);
               }
@@ -371,6 +385,9 @@ jobs:
         continue-on-error: true
         env:
           COMPOSER_AUTH: ${{ secrets.COMPOSER_AUTH }}
+          REVIEW_STACK: ${{ inputs.stack }}
+          IS_STANDALONE_MODULE_REPO: ${{ steps.changed-files.outputs.is_standalone_module_repo }}
+          STANDALONE_COMPOSER_REPOSITORIES: ${{ inputs.standalone-composer-repositories }}
         run: |
           log="${RUNNER_TEMP}/composer-install.log"
           : > "$log"
@@ -385,6 +402,64 @@ jobs:
             echo "composer.json not found; skipping project dependency bootstrap." | tee "$log"
             echo "autoload_present=false" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          # Standalone Magento modules usually omit repositories in composer.json.
+          # Register Magento Marketplace and the Zynqa Composer repo globally so
+          # magento/framework and ogl/* resolve without rewriting the working tree.
+          configure_standalone_composer_repositories() {
+            local raw="${STANDALONE_COMPOSER_REPOSITORIES-}"
+            if [ -z "${raw}" ]; then
+              echo "No standalone Composer repositories configured."
+              return 0
+            fi
+
+            local urls=()
+            local url repo_name index=0
+            IFS=',' read -r -a urls <<< "$raw"
+            for url in "${urls[@]}"; do
+              url="${url#"${url%%[![:space:]]*}"}"
+              url="${url%"${url##*[![:space:]]}"}"
+              if [ -z "$url" ]; then
+                continue
+              fi
+
+              case "$url" in
+                *$'\n'*|*$'\r'*|*' '*|*$'\t'*|*'"'*|*"'"*|*'`'*|*'$'*|*';'*|*'|'*|*'&'*|*'('*|*')'*|*'<'*|*'>'*|*'\\'*)
+                  echo "Skipping unsafe Composer repository URL."
+                  continue
+                  ;;
+              esac
+              case "$url" in
+                https://?*|http://?*) ;;
+                *)
+                  echo "Skipping invalid Composer repository URL."
+                  continue
+                  ;;
+              esac
+
+              case "$url" in
+                https://repo.magento.com|https://repo.magento.com/|http://repo.magento.com|http://repo.magento.com/)
+                  repo_name="magento"
+                  ;;
+                https://repo.zynqa.com|https://repo.zynqa.com/|http://repo.zynqa.com|http://repo.zynqa.com/)
+                  repo_name="zynqa"
+                  ;;
+                *)
+                  repo_name="standalone-${index}"
+                  ;;
+              esac
+
+              composer config --global "repositories.${repo_name}" composer "$url"
+              echo "Configured global Composer repository ${repo_name}."
+              index=$((index + 1))
+            done
+          }
+
+          if [ "${REVIEW_STACK:-}" = "magento" ] \
+            && [ "${IS_STANDALONE_MODULE_REPO:-}" = "true" ] \
+            && [ "${COMPOSER_AUTH_CONFIGURED:-}" = "true" ]; then
+            configure_standalone_composer_repositories
           fi
 
           # Applications commit a lock file and are installed from it. Libraries usually do

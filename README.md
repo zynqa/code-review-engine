@@ -42,7 +42,7 @@ This check is usually enabled for Magento application repos and disabled for sta
 
 Runs only against files changed in the PR, not the whole repository. Findings on unchanged lines, and PHPStan findings in untouched files that a project config still scans, are ignored. A PHPCS, PHPStan, or PHPMD run that exits non-zero with no parsed findings still fails the check, because that usually means the tool crashed. Changed paths are written as NUL-separated lists and passed as separate arguments, so spaces and shell metacharacters in filenames cannot change the command.
 
-Standalone Magento module repositories (`composer.json` type `magento2-module` and no `app/etc/config.php`) always run PHPCS and PHPMD on changed files. When `COMPOSER_AUTH` is configured and `composer.json` is present, the workflow also bootstraps project dependencies (`composer install` when `composer.lock` exists, otherwise `composer update` with the same flags used for libraries). If that bootstrap creates `vendor/autoload.php`, PHPStan runs, including `bitexpert/phpstan-magento` when `vendor/magento/framework` is installed. If `COMPOSER_AUTH` is empty or the standalone bootstrap fails, PHPStan is skipped cleanly, PHPCS and PHPMD still run, and the summary comment explains why PHPStan was skipped.
+Standalone Magento module repositories (`composer.json` type `magento2-module`, or type `metapackage` on the Magento stack, and no `app/etc/config.php`) always run PHPCS and PHPMD on changed files. When `COMPOSER_AUTH` is configured and `composer.json` is present, the workflow also bootstraps project dependencies (`composer install` when `composer.lock` exists, otherwise `composer update` with the same flags used for libraries). Before that bootstrap, standalone Magento modules register the Composer repositories from `standalone-composer-repositories` with `composer config --global`, so `magento/framework` and `ogl/*` resolve without rewriting the repository `composer.json`. If that bootstrap creates `vendor/autoload.php`, PHPStan runs, including `bitexpert/phpstan-magento` when `vendor/magento/framework` is installed. If `COMPOSER_AUTH` is empty or the standalone bootstrap fails, PHPStan is skipped cleanly, PHPCS and PHPMD still run, and the summary comment explains why PHPStan was skipped.
 
 If the project dependency install fails, the static-analysis summary posts the real Composer error after redacting credentials, tokens, and embedded URL passwords. The `allow-plugins` hint appears only when the captured error actually mentions plugin blocking. Authentication failures include a hint to configure `COMPOSER_AUTH`.
 
@@ -150,6 +150,7 @@ jobs:
 | `stack` | `magento` | `magento` or `laravel`. Selects the PHPCS standard, formatter, and AI persona |
 | `php-version` | `8.2` | PHP version for static analysis and tests |
 | `magento-version` | `2.4.7` | Passed to the reviewer so AI guidance matches the target Magento version. Ignored when `stack` is not `magento` |
+| `standalone-composer-repositories` | `https://repo.magento.com/,https://repo.zynqa.com/` | Comma-separated Composer repository URLs registered with `composer config --global` before standalone Magento module dependency bootstrap. Empty entries are skipped. A blank value skips extra repository configuration |
 | `strict-mode` | `false` | Enables stricter AI review behavior |
 | `jira-project-key` | `''` | Used for Jira ticket extraction and PR convention checks |
 | `allowed-jira-project-keys` | `''` | Comma-separated extra Jira project keys accepted by PR validation |
@@ -218,7 +219,7 @@ with:
 
 ### Standalone Magento module repository
 
-These repositories run PHPCS and PHPMD. PHPStan runs when `COMPOSER_AUTH` is set and dependency bootstrap succeeds; otherwise PHPStan is skipped and the summary says why.
+These repositories are detected when `composer.json` exists, `app/etc/config.php` is absent, and the package type is `magento2-module`, or `metapackage` on the Magento stack. They run PHPCS and PHPMD. When `COMPOSER_AUTH` is set, the workflow registers `standalone-composer-repositories` globally and bootstraps project dependencies. PHPStan runs when that bootstrap succeeds; otherwise PHPStan is skipped and the summary says why. A Magento `metapackage` that still contains `app/etc/config.php` is treated as an application repository.
 
 Typical settings:
 

@@ -57,6 +57,46 @@ test('standalone Magento modules bootstrap dependencies only when COMPOSER_AUTH 
   assert.doesNotMatch(phpmd, /is_standalone_module_repo/);
 });
 
+test('standalone-composer-repositories defaults to Magento and Zynqa and wires composer config --global', () => {
+  const workflow = reviewWorkflow();
+  const install = stepBlock(workflow, 'Install project dependencies for static analysis');
+
+  assert.match(
+    workflow,
+    /standalone-composer-repositories:[\s\S]*?type: string[\s\S]*?default: 'https:\/\/repo\.magento\.com\/,https:\/\/repo\.zynqa\.com\/'|standalone-composer-repositories:[\s\S]*?default: 'https:\/\/repo\.magento\.com\/,https:\/\/repo\.zynqa\.com\/'[\s\S]*?type: string/
+  );
+  assert.match(install, /STANDALONE_COMPOSER_REPOSITORIES: \$\{\{ inputs\.standalone-composer-repositories \}\}/);
+  assert.match(install, /composer config --global "repositories\.\$\{repo_name\}" composer "\$url"/);
+  assert.match(install, /repo_name="magento"/);
+  assert.match(install, /repo_name="zynqa"/);
+  assert.match(install, /https:\/\/repo\.magento\.com\//);
+  assert.match(install, /https:\/\/repo\.zynqa\.com\//);
+  assert.match(install, /REVIEW_STACK: \$\{\{ inputs\.stack \}\}/);
+  assert.match(install, /IS_STANDALONE_MODULE_REPO: \$\{\{ steps\.changed-files\.outputs\.is_standalone_module_repo \}\}/);
+  assert.match(install, /\[ "\$\{REVIEW_STACK:-\}" = "magento" \]/);
+  assert.match(install, /\[ "\$\{IS_STANDALONE_MODULE_REPO:-\}" = "true" \]/);
+  assert.match(install, /\[ "\$\{COMPOSER_AUTH_CONFIGURED:-\}" = "true" \]/);
+  assert.match(install, /if \[ -z "\$\{raw\}" \]; then/);
+  assert.match(install, /Skipping unsafe Composer repository URL/);
+  assert.match(install, /Skipping invalid Composer repository URL/);
+  assert.doesNotMatch(install, /composer config repositories\./);
+  assert.doesNotMatch(install, /composer\.json.*"repositories"/);
+});
+
+test('Magento metapackage repos are standalone only when app/etc/config.php is absent', () => {
+  const workflow = reviewWorkflow();
+  const collect = stepBlock(workflow, 'Collect changed files');
+
+  assert.match(collect, /REVIEW_STACK: \$\{\{ inputs\.stack \}\}/);
+  assert.match(collect, /fs\.existsSync\('composer\.json'\) && !fs\.existsSync\('app\/etc\/config\.php'\)/);
+  assert.match(collect, /composerJson\.type === 'magento2-module'/);
+  assert.match(collect, /reviewStack === 'magento' && composerJson\.type === 'metapackage'/);
+  assert.match(
+    collect,
+    /composerJson\.type === 'magento2-module' \|\|\s+\(reviewStack === 'magento' && composerJson\.type === 'metapackage'\)/
+  );
+});
+
 test('review.yml never references secrets in any if expression', () => {
   const workflow = reviewWorkflow();
   const lines = workflow.split('\n');
