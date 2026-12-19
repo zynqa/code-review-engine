@@ -850,20 +850,114 @@ jobs:
       - name: Composer audit
         id: composer-audit
         if: steps.changed-files.outputs.composer_lock_changed == 'true'
+        env:
+          # Same PR base commit the rest of this workflow already uses (module
+          # registration and AI review). review.yml does not git-diff; this SHA
+          # is the base identifier. BASE_REF is the fallback branch name.
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           set +e
           # --abandoned=report records abandoned packages without failing the audit by itself.
           # Security advisories are the findings that fail the job, via the report step.
+          # composer audit exits non-zero when advisories are found; capture JSON anyway.
+          base_dir=""
+          cleanup_base_dir() {
+            if [ -n "${base_dir}" ]; then
+              rm -rf "${base_dir}"
+            fi
+          }
+          trap cleanup_base_dir EXIT
+
+          audit_json_valid() {
+            php -r '$raw = stream_get_contents(STDIN); exit(json_decode($raw) === null ? 1 : 0);'
+          }
+
+          write_unavailable_audit() {
+            local dest="$1"
+            local reason="$2"
+            printf '%s\n' "{\"unavailable\":true,\"reason\":\"${reason}\"}" > "$dest"
+          }
+
           if [ ! -f composer.lock ]; then
-            printf '%s\n' '{"unavailable":true,"reason":"composer.lock is not on disk"}' > composer-audit.json
+            write_unavailable_audit composer-audit.json "composer.lock is not on disk"
+            printf '%s\n' '{"baseLockfile":false}' > composer-audit-baseline.json
             exit 0
           fi
 
           composer audit --locked --abandoned=report --format=json > composer-audit.json 2> composer-audit.err
-          if ! php -r '$raw = stream_get_contents(STDIN); exit(json_decode($raw) === null ? 1 : 0);' < composer-audit.json; then
+          if ! audit_json_valid < composer-audit.json; then
             echo "Composer audit did not return JSON. The check continues without failing on this."
             cat composer-audit.err || true
-            printf '%s\n' '{"unavailable":true,"reason":"composer audit did not return JSON, often because the advisory service was unreachable"}' > composer-audit.json
+            write_unavailable_audit composer-audit.json "composer audit did not return JSON, often because the advisory service was unreachable"
+          fi
+
+          # Baseline against the base-branch lockfile so pre-existing advisories
+          # do not fail Static Analysis. composer audit --locked --working-dir
+          # requires composer.json next to composer.lock (verified empirically).
+          fetch_base() {
+            if [ -n "${BASE_SHA:-}" ]; then
+              git fetch --no-tags --depth=1 origin "${BASE_SHA}" >/dev/null 2>&1 && return 0
+            fi
+            if [ -n "${BASE_REF:-}" ]; then
+              git fetch --no-tags --depth=1 origin "${BASE_REF}" >/dev/null 2>&1 && return 0
+            fi
+            return 1
+          }
+
+          resolve_base_rev() {
+            if [ -n "${BASE_SHA:-}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              printf '%s\n' "${BASE_SHA}"
+              return 0
+            fi
+            if [ -n "${BASE_REF:-}" ] && git rev-parse --verify --quiet "origin/${BASE_REF}" >/dev/null; then
+              printf '%s\n' "origin/${BASE_REF}"
+              return 0
+            fi
+            return 1
+          }
+
+          fetch_base || fetch_base || true
+          base_rev="$(resolve_base_rev || true)"
+
+          if [ -z "${base_rev}" ]; then
+            echo "Could not resolve the pull request base commit; Composer audit baseline is unavailable."
+            printf '%s\n' '{"baseLockfile":true,"unavailable":true,"reason":"could not resolve the pull request base commit"}' > composer-audit-baseline.json
+            write_unavailable_audit composer-audit-base.json "could not resolve the pull request base commit"
+            exit 0
+          fi
+
+          if ! git cat-file -e "${base_rev}:composer.lock" 2>/dev/null; then
+            echo "composer.lock is not on the base branch; every PR advisory is treated as new."
+            printf '%s\n' '{"baseLockfile":false}' > composer-audit-baseline.json
+            exit 0
+          fi
+
+          printf '%s\n' '{"baseLockfile":true}' > composer-audit-baseline.json
+          base_dir="$(mktemp -d)"
+          git show "${base_rev}:composer.lock" > "${base_dir}/composer.lock"
+          if git cat-file -e "${base_rev}:composer.json" 2>/dev/null; then
+            git show "${base_rev}:composer.json" > "${base_dir}/composer.json"
+          else
+            # Composer refuses --working-dir without composer.json. A stub is
+            # enough for --locked, which reads packages from composer.lock.
+            printf '%s\n' '{"name":"zynqa/composer-audit-baseline"}' > "${base_dir}/composer.json"
+          fi
+
+          run_base_audit() {
+            composer audit --locked --abandoned=report --format=json --working-dir="${base_dir}" > composer-audit-base.json 2> composer-audit-base.err
+          }
+
+          run_base_audit
+          if ! audit_json_valid < composer-audit-base.json; then
+            echo "Base-branch Composer audit did not return JSON. Retrying once."
+            cat composer-audit-base.err || true
+            run_base_audit
+          fi
+          if ! audit_json_valid < composer-audit-base.json; then
+            echo "Base-branch Composer audit did not return JSON after retry. Pre-existing advisories will not fail the check."
+            cat composer-audit-base.err || true
+            write_unavailable_audit composer-audit-base.json "composer audit of the base branch composer.lock did not return JSON, often because the advisory service was unreachable"
           fi
           exit 0
 
@@ -894,6 +988,8 @@ jobs:
           PHPCS_ERROR_LOG: ${{ github.workspace }}/phpcs.err
           PHPSTAN_ERROR_LOG: ${{ github.workspace }}/phpstan.err
           PHPMD_ERROR_LOG: ${{ github.workspace }}/phpmd.err
+          COMPOSER_AUDIT_BASE_PATH: ${{ github.workspace }}/composer-audit-base.json
+          COMPOSER_AUDIT_BASELINE_PATH: ${{ github.workspace }}/composer-audit-baseline.json
         run: node .code-review-engine/actions/claude-reviewer/src/static-analysis-report.js
 
       - name: Fail on static-analysis findings

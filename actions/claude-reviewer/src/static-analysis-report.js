@@ -178,8 +178,66 @@ function parsePhpmd(reportPath) {
   return findings;
 }
 
+function composerAdvisoryKey(packageName, advisory) {
+  const pkg = String((advisory && advisory.packageName) || packageName || '').trim();
+  const advisoryId = advisory && advisory.advisoryId ? String(advisory.advisoryId).trim() : '';
+  if (advisoryId) {
+    return `${pkg}::${advisoryId}`;
+  }
+
+  const cve = advisory && advisory.cve ? String(advisory.cve).trim() : '';
+  if (cve) {
+    return `${pkg}::cve::${cve}`;
+  }
+
+  const link = advisory && advisory.link ? String(advisory.link).trim() : '';
+  if (link) {
+    return `${pkg}::link::${link}`;
+  }
+
+  const title = advisory && advisory.title ? String(advisory.title).trim() : '';
+  if (title) {
+    return `${pkg}::title::${title}`;
+  }
+
+  return `${pkg}::unidentified`;
+}
+
+function composerAdvisoryFinding(packageName, advisory) {
+  const title = (advisory && advisory.title) || 'Security advisory';
+  const cve = advisory && advisory.cve ? ` ${advisory.cve}` : '';
+  const severity = advisory && advisory.severity ? ` [${advisory.severity}]` : '';
+  const link = advisory && advisory.link ? ` ${advisory.link}` : '';
+  return {
+    tool: 'Composer Audit',
+    path: 'composer.lock',
+    line: 1,
+    message: `${packageName}: ${title}${cve}${severity}.${link}`.replace(/\.\s*$/, '.'),
+    rule: (advisory && (advisory.advisoryId || advisory.cve)) || 'Security advisory',
+    level: 'error',
+    packageName,
+    advisoryKey: composerAdvisoryKey(packageName, advisory || {}),
+  };
+}
+
+function emptyComposerAudit(overrides = {}) {
+  return {
+    findings: [],
+    advisories: [],
+    abandoned: [],
+    unavailable: false,
+    reason: '',
+    preexistingAdvisoryCount: 0,
+    preexistingPackageCount: 0,
+    baselineUnavailable: false,
+    baselineReason: '',
+    nonBlockingAdvisoryCount: 0,
+    ...overrides,
+  };
+}
+
 function parseComposerAudit(reportPath) {
-  const empty = { findings: [], abandoned: [], unavailable: false, reason: '' };
+  const empty = emptyComposerAudit();
   if (!fs.existsSync(reportPath)) {
     return empty;
   }
@@ -193,39 +251,31 @@ function parseComposerAudit(reportPath) {
   try {
     report = JSON.parse(raw);
   } catch (error) {
-    return {
-      findings: [],
-      abandoned: [],
+    return emptyComposerAudit({
       unavailable: true,
       reason: 'Composer audit output was not valid JSON.',
-    };
+    });
   }
 
   if (!report || report.unavailable) {
-    return {
-      findings: [],
-      abandoned: [],
+    return emptyComposerAudit({
       unavailable: true,
       reason: (report && report.reason) || 'Composer audit was unavailable.',
-    };
+    });
   }
 
   const findings = [];
-  const advisories = report.advisories && typeof report.advisories === 'object' ? report.advisories : {};
-  for (const [packageName, entries] of Object.entries(advisories)) {
+  const advisories = [];
+  const advisoryMap = report.advisories && typeof report.advisories === 'object' ? report.advisories : {};
+  for (const [packageName, entries] of Object.entries(advisoryMap)) {
     const list = Array.isArray(entries) ? entries : [];
     for (const advisory of list) {
-      const title = advisory.title || 'Security advisory';
-      const cve = advisory.cve ? ` ${advisory.cve}` : '';
-      const severity = advisory.severity ? ` [${advisory.severity}]` : '';
-      const link = advisory.link ? ` ${advisory.link}` : '';
-      findings.push({
-        tool: 'Composer Audit',
-        path: 'composer.lock',
-        line: 1,
-        message: `${packageName}: ${title}${cve}${severity}.${link}`.replace(/\.\s*$/, '.'),
-        rule: advisory.advisoryId || advisory.cve || 'Security advisory',
-        level: 'error',
+      const finding = composerAdvisoryFinding(packageName, advisory || {});
+      findings.push(finding);
+      advisories.push({
+        packageName,
+        key: finding.advisoryKey,
+        finding,
       });
     }
   }
@@ -245,7 +295,104 @@ function parseComposerAudit(reportPath) {
     }
   }
 
-  return { findings, abandoned, unavailable: false, reason: '' };
+  return emptyComposerAudit({ findings, advisories, abandoned });
+}
+
+function readComposerAuditBaselineMeta(baselinePath) {
+  if (!baselinePath || !fs.existsSync(baselinePath)) {
+    return null;
+  }
+
+  const raw = fs.readFileSync(baselinePath, 'utf8').trim();
+  if (!raw) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (error) {
+    return { unavailable: true, reason: 'Composer audit baseline metadata was not valid JSON.' };
+  }
+}
+
+function uniquePackageCount(advisories) {
+  return new Set((advisories || []).map((entry) => entry.packageName).filter(Boolean)).size;
+}
+
+function applyComposerAuditBaseline(prAudit, reportsDir, options = {}) {
+  if (!prAudit || prAudit.unavailable) {
+    return prAudit || emptyComposerAudit({ unavailable: true, reason: 'Composer audit was unavailable.' });
+  }
+
+  const directory = reportsDir || process.cwd();
+  const baselinePath = options.baselinePath
+    || process.env.COMPOSER_AUDIT_BASELINE_PATH
+    || path.join(directory, 'composer-audit-baseline.json');
+  const baseAuditPath = options.baseAuditPath
+    || process.env.COMPOSER_AUDIT_BASE_PATH
+    || path.join(directory, 'composer-audit-base.json');
+  const baseline = readComposerAuditBaselineMeta(baselinePath);
+
+  // No baseline metadata means composer.lock was newly added, or an older
+  // report run with no base lockfile. Every PR advisory stays blocking.
+  if (!baseline) {
+    return emptyComposerAudit({
+      findings: prAudit.findings,
+      advisories: prAudit.advisories,
+      abandoned: prAudit.abandoned,
+    });
+  }
+
+  if (baseline.unavailable) {
+    return emptyComposerAudit({
+      findings: [],
+      advisories: prAudit.advisories,
+      abandoned: prAudit.abandoned,
+      baselineUnavailable: true,
+      baselineReason: baseline.reason || 'the base-branch audit baseline could not be computed',
+      nonBlockingAdvisoryCount: (prAudit.findings || []).length,
+    });
+  }
+
+  if (baseline.baseLockfile !== true) {
+    return emptyComposerAudit({
+      findings: prAudit.findings,
+      advisories: prAudit.advisories,
+      abandoned: prAudit.abandoned,
+    });
+  }
+
+  const baseAudit = parseComposerAudit(baseAuditPath);
+  if (!fs.existsSync(baseAuditPath) || baseAudit.unavailable) {
+    return emptyComposerAudit({
+      findings: [],
+      advisories: prAudit.advisories,
+      abandoned: prAudit.abandoned,
+      baselineUnavailable: true,
+      baselineReason: baseAudit.reason || 'the base-branch Composer audit was missing or invalid',
+      nonBlockingAdvisoryCount: (prAudit.findings || []).length,
+    });
+  }
+
+  const baseKeys = new Set((baseAudit.advisories || []).map((entry) => entry.key));
+  const newAdvisories = [];
+  const preexistingAdvisories = [];
+  for (const entry of prAudit.advisories || []) {
+    if (baseKeys.has(entry.key)) {
+      preexistingAdvisories.push(entry);
+    } else {
+      newAdvisories.push(entry);
+    }
+  }
+
+  return emptyComposerAudit({
+    findings: newAdvisories.map((entry) => entry.finding),
+    advisories: prAudit.advisories,
+    abandoned: prAudit.abandoned,
+    preexistingAdvisoryCount: preexistingAdvisories.length,
+    preexistingPackageCount: uniquePackageCount(preexistingAdvisories),
+  });
 }
 
 function dedupeFindings(findings) {
@@ -564,6 +711,24 @@ function buildSummary(findings, depsInstallOutcome, audit = {}, context = {}) {
       'This does not fail the check.\n\n';
   }
 
+  if (audit.baselineUnavailable) {
+    body += ':warning: Composer audit baseline against the base branch could not be computed' +
+      `${audit.baselineReason ? `: ${audit.baselineReason}` : ''}. ` +
+      'This does not fail the check.\n\n';
+    const pending = Number(audit.nonBlockingAdvisoryCount || 0);
+    if (pending > 0) {
+      body += `Composer security advisories on this PR (not blocking because the base-branch baseline was unavailable): ${pending} advisor${pending === 1 ? 'y' : 'ies'}.\n\n`;
+    }
+  }
+
+  const preexistingCount = Number(audit.preexistingAdvisoryCount || 0);
+  if (preexistingCount > 0) {
+    const packageCount = Number(audit.preexistingPackageCount || 0);
+    body += 'Pre-existing Composer security advisories on base branch (not blocking, not introduced by this PR): ' +
+      `${preexistingCount} advisor${preexistingCount === 1 ? 'y' : 'ies'} across ` +
+      `${packageCount} package${packageCount === 1 ? '' : 's'}\n\n`;
+  }
+
   if (Array.isArray(audit.abandoned) && audit.abandoned.length > 0) {
     body += 'Abandoned Composer packages (reported, not blocking):\n';
     body += audit.abandoned.map((entry) => `- ${entry}`).join('\n');
@@ -834,7 +999,10 @@ function reportHasContent(filePath) {
 }
 
 function assembleStaticAnalysisReport(reportsDir, changedLinesByPath) {
-  const audit = parseComposerAudit(path.join(reportsDir, 'composer-audit.json'));
+  const audit = applyComposerAuditBaseline(
+    parseComposerAudit(path.join(reportsDir, 'composer-audit.json')),
+    reportsDir
+  );
   const phpstanFindings = parsePhpstan(path.join(reportsDir, 'phpstan-report.json'));
   const phpcsFindings = parsePhpcs(path.join(reportsDir, 'phpcs-report.json'));
   const phpmdFindings = parsePhpmd(path.join(reportsDir, 'phpmd-report.xml'));
@@ -938,6 +1106,8 @@ module.exports = {
   parsePhpstan,
   parsePhpmd,
   parseComposerAudit,
+  composerAdvisoryKey,
+  applyComposerAuditBaseline,
   stripAnsiEscapeCodes,
   redactComposerSecrets,
   extractComposerError,
