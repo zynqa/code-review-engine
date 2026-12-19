@@ -274,27 +274,35 @@ function countByTool(findings) {
 
 const COMPOSER_ERROR_EXCERPT_LIMIT = 1800;
 
+function stripAnsiEscapeCodes(text) {
+  return String(text || '')
+    .replace(/\u001B\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001B\][^\u0007]*(?:\u0007|\u001B\\)/g, '')
+    .replace(/\u001B[@-Z\\-_]/g, '');
+}
+
 function redactComposerSecrets(text) {
-  let sanitized = String(text || '');
+  let sanitized = stripAnsiEscapeCodes(text);
 
   sanitized = sanitized.replace(
-    /\b((?:https?|ssh|git):\/\/)([^/\s"'<>]+):([^/\s"'<>]+)@/gi,
-    '$1[redacted]@'
+    /\b((?:https?|ssh|git):\/\/)([^/\s"'<>@]+)@/gi,
+    '$1[REDACTED]@'
   );
   sanitized = sanitized.replace(
     /\bAuthorization:\s*(Bearer|Basic|token)\s+\S+/gi,
-    'Authorization: $1 [redacted]'
+    'Authorization: $1 [REDACTED]'
   );
-  sanitized = sanitized.replace(/\bBearer\s+[A-Za-z0-9._\-+=\/]+/gi, 'Bearer [redacted]');
-  sanitized = sanitized.replace(/\bgithub_pat_[A-Za-z0-9_]+\b/g, '[redacted]');
-  sanitized = sanitized.replace(/\bgh[pousr]_[A-Za-z0-9_]+\b/g, '[redacted]');
+  sanitized = sanitized.replace(/\bBearer\s+[A-Za-z0-9._\-+=\/]+/gi, 'Bearer [REDACTED]');
+  sanitized = sanitized.replace(/\bBasic\s+[A-Za-z0-9+\/=]+/gi, 'Basic [REDACTED]');
+  sanitized = sanitized.replace(/\bgithub_pat_[A-Za-z0-9_]+\b/g, '[REDACTED]');
+  sanitized = sanitized.replace(/\bgh[pousr]_[A-Za-z0-9_]+\b/g, '[REDACTED]');
   sanitized = sanitized.replace(
-    /("?(?:github-oauth|gitlab-oauth|gitlab-token|bitbucket-oauth|bearer|password|token|COMPOSER_AUTH)"?\s*:\s*)("[^"]*"|'[^']*'|\{[^{}]*\}|\S+)/gi,
-    '$1"[redacted]"'
+    /("?(?:github-oauth|gitlab-oauth|gitlab-token|bitbucket-oauth|http-basic|bearer|username|password|token|COMPOSER_AUTH)"?\s*:\s*)("[^"]*"|'[^']*'|\{[^{}]*\}|\S+)/gi,
+    '$1"[REDACTED]"'
   );
   sanitized = sanitized.replace(
     /\bCOMPOSER_AUTH\s*=\s*("[^"]*"|'[^']*'|\S+)/gi,
-    'COMPOSER_AUTH=[redacted]'
+    'COMPOSER_AUTH=[REDACTED]'
   );
 
   return sanitized;
@@ -340,7 +348,7 @@ function composerErrorMentionsAllowPlugins(logText) {
 }
 
 function composerErrorLooksLikeAuthFailure(logText) {
-  return /authentication failed|access denied|http basic|could not authenticate|invalid credentials|401\b|403\b|permission denied \(publickey\)|failed to clone .+ via https|could not be downloaded|failed to download .+ (?:401|403)|the requested url returned error: 40[13]/i.test(
+  return /(?:^|[^0-9])(?:401|403)(?:[^0-9]|$)|http basic:\s*access denied|access denied|authentication|permission denied|invalid credentials|unauthorized|forbidden|auth\.json|could not authenticate/i.test(
     String(logText || '')
   );
 }
@@ -777,6 +785,7 @@ module.exports = {
   parsePhpstan,
   parsePhpmd,
   parseComposerAudit,
+  stripAnsiEscapeCodes,
   redactComposerSecrets,
   extractComposerError,
   composerErrorMentionsAllowPlugins,

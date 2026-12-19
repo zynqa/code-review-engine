@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {
+  stripAnsiEscapeCodes,
   redactComposerSecrets,
   extractComposerError,
   composerErrorMentionsAllowPlugins,
@@ -55,6 +56,15 @@ const GENERIC_LOG = `
 The following exception is caused by a process timeout while reading packages.json
 `;
 
+const PACKAGIST_NETWORK_LOG = `
+The "https://repo.packagist.org/packages.json" file could not be downloaded: failed to open stream: Connection timed out
+https://repo.packagist.org could not be fully loaded, package information was loaded from the local cache and may be out of date
+`;
+
+const PACKAGIST_500_LOG = `
+The "https://repo.packagist.org/packages.json" file could not be downloaded (HTTP/1.1 500 Internal Server Error)
+`;
+
 test('extracts an HTTP Basic auth failure from the Composer log', () => {
   const excerpt = extractComposerError(AUTH_FAILURE_LOG);
   assert.match(excerpt, /Failed to clone https:\/\/github.com\/ebizmarts\/brippo-payments\.git/);
@@ -82,6 +92,20 @@ test('extracts a generic Composer error when no known class matches', () => {
   assert.match(excerpt, /process timeout while reading packages\.json/);
   assert.equal(composerErrorLooksLikeAuthFailure(GENERIC_LOG), false);
   assert.equal(composerErrorMentionsAllowPlugins(GENERIC_LOG), false);
+});
+
+test('Packagist network and 500 download failures are not treated as auth errors', () => {
+  assert.equal(composerErrorLooksLikeAuthFailure(PACKAGIST_NETWORK_LOG), false);
+  assert.equal(composerErrorLooksLikeAuthFailure(PACKAGIST_500_LOG), false);
+
+  const networkSummary = buildSummary([], 'failure', {}, { composerInstallLog: PACKAGIST_NETWORK_LOG });
+  assert.match(networkSummary, /could not be downloaded/);
+  assert.doesNotMatch(networkSummary, /COMPOSER_AUTH/);
+  assert.doesNotMatch(networkSummary, /authentication failure/);
+
+  const serverSummary = buildSummary([], 'failure', {}, { composerInstallLog: PACKAGIST_500_LOG });
+  assert.match(serverSummary, /500 Internal Server Error/);
+  assert.doesNotMatch(serverSummary, /COMPOSER_AUTH/);
 });
 
 test('missing Composer log is reported without inventing an allow-plugins cause', () => {
@@ -112,12 +136,50 @@ test('redacts URL credentials, Bearer tokens, and GitHub PATs from error excerpt
   assert.doesNotMatch(sanitized, /github_pat_11AAAAAAA0abcdefghijklmnopqrstuvwxyz123456/);
   assert.doesNotMatch(sanitized, /ghp_abcdefghijklmnopqrstuvwxyz1234567890ABCD/);
   assert.doesNotMatch(sanitized, /ghp_leakedtokenvalue1234567890/);
-  assert.match(sanitized, /https:\/\/\[redacted\]@repo\.example\.test/);
-  assert.match(sanitized, /Bearer \[redacted\]/);
+  assert.match(sanitized, /https:\/\/\[REDACTED\]@repo\.example\.test/);
+  assert.match(sanitized, /Bearer \[REDACTED\]/);
 
   const excerpt = extractComposerError(raw);
   assert.doesNotMatch(excerpt, /s3cret-pass/);
   assert.doesNotMatch(excerpt, /ghp_abcdefghijklmnopqrstuvwxyz1234567890ABCD/);
+});
+
+test('strips ANSI escape codes from Composer error excerpts', () => {
+  const raw = '\u001b[31mFailed to clone https://github.com/example/private.git\u001b[0m\n\u001b[1;33mAuthentication failed\u001b[0m';
+  assert.equal(
+    stripAnsiEscapeCodes(raw),
+    'Failed to clone https://github.com/example/private.git\nAuthentication failed'
+  );
+
+  const excerpt = extractComposerError(raw);
+  assert.doesNotMatch(excerpt, /\u001b\[/);
+  assert.match(excerpt, /Authentication failed/);
+});
+
+test('redacts http-basic username and password, token-as-username URLs, and bare Basic tokens', () => {
+  const raw = [
+    'Failed to download https://x-access-token@github.com/zynqa/private-module.git',
+    'Using auth.json credentials:',
+    '{',
+    '    "http-basic": {',
+    '        "repo.magento.com": {',
+    '            "username": "magento-public-key",',
+    '            "password": "magento-private-key"',
+    '        }',
+    '    }',
+    '}',
+    'Basic dXNlcjpwYXNzd29yZA==',
+  ].join('\n');
+
+  const sanitized = redactComposerSecrets(raw);
+  assert.match(sanitized, /https:\/\/\[REDACTED\]@github\.com\/zynqa\/private-module\.git/);
+  assert.doesNotMatch(sanitized, /x-access-token@/);
+  assert.doesNotMatch(sanitized, /magento-public-key/);
+  assert.doesNotMatch(sanitized, /magento-private-key/);
+  assert.match(sanitized, /"username": "\[REDACTED\]"/);
+  assert.match(sanitized, /"password": "\[REDACTED\]"/);
+  assert.match(sanitized, /Basic \[REDACTED\]/);
+  assert.doesNotMatch(sanitized, /dXNlcjpwYXNzd29yZA==/);
 });
 
 test('auth failure summary includes the real error and COMPOSER_AUTH hint', () => {

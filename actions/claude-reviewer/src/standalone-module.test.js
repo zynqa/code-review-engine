@@ -44,8 +44,10 @@ test('standalone Magento modules bootstrap dependencies only when COMPOSER_AUTH 
   const phpstan = stepBlock(workflow, 'PHPStan');
   const phpmd = stepBlock(workflow, 'PHP Mess Detector');
 
+  assert.match(workflow, /COMPOSER_AUTH_CONFIGURED: \$\{\{ secrets\.COMPOSER_AUTH != '' && 'true' \|\| 'false' \}\}/);
   assert.match(install, /is_standalone_module_repo != 'true'/);
-  assert.match(install, /secrets\.COMPOSER_AUTH != ''/);
+  assert.match(install, /env\.COMPOSER_AUTH_CONFIGURED == 'true'/);
+  assert.doesNotMatch(install, /if:.*secrets\./);
   assert.match(install, /hashFiles\('composer\.json'\) != ''/);
   assert.match(install, /continue-on-error: true/);
   assert.match(phpstan, /php_count != '0'/);
@@ -53,6 +55,35 @@ test('standalone Magento modules bootstrap dependencies only when COMPOSER_AUTH 
   assert.match(phpstan, /install-deps\.outcome == 'success'/);
   assert.match(phpmd, /php_count != '0'/);
   assert.doesNotMatch(phpmd, /is_standalone_module_repo/);
+});
+
+test('review.yml never references secrets in any if expression', () => {
+  const workflow = reviewWorkflow();
+  const lines = workflow.split('\n');
+  let inIfBlock = false;
+  let ifIndent = 0;
+
+  for (const line of lines) {
+    const ifMatch = line.match(/^(\s*)if:/);
+    if (ifMatch) {
+      inIfBlock = /if:\s*[|>]/.test(line);
+      ifIndent = ifMatch[1].length;
+      assert.doesNotMatch(line, /secrets\./, `secrets context is not allowed in: ${line.trim()}`);
+      continue;
+    }
+
+    if (!inIfBlock) {
+      continue;
+    }
+
+    const indent = (line.match(/^(\s*)/) || ['', ''])[1].length;
+    if (line.trim() === '' || indent > ifIndent) {
+      assert.doesNotMatch(line, /secrets\./, `secrets context is not allowed in: ${line.trim()}`);
+      continue;
+    }
+
+    inIfBlock = false;
+  }
 });
 
 test('standalone PHPStan skip summary explains a missing COMPOSER_AUTH secret', () => {
@@ -84,6 +115,7 @@ test('standalone PHPStan skip summary includes the sanitized install error', () 
   assert.match(summary, /COMPOSER_AUTH/);
   assert.doesNotMatch(summary, /super-secret/);
   assert.doesNotMatch(summary, /token-user:super-secret/);
+  assert.match(summary, /https:\/\/\[REDACTED\]@repo\.example\.test/);
 });
 
 test('standalone PHPStan success summary does not claim PHPStan was skipped', () => {

@@ -225,6 +225,10 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+    env:
+      # secrets.* is not allowed in step if: expressions. Map the optional secret
+      # to a job env flag that later steps can test safely.
+      COMPOSER_AUTH_CONFIGURED: ${{ secrets.COMPOSER_AUTH != '' && 'true' || 'false' }}
 
     steps:
       - name: Checkout repository
@@ -363,7 +367,7 @@ jobs:
 
       - name: Install project dependencies for static analysis
         id: install-deps
-        if: steps.changed-files.outputs.php_count != '0' && (steps.changed-files.outputs.is_standalone_module_repo != 'true' || (secrets.COMPOSER_AUTH != '' && hashFiles('composer.json') != ''))
+        if: steps.changed-files.outputs.php_count != '0' && (steps.changed-files.outputs.is_standalone_module_repo != 'true' || (env.COMPOSER_AUTH_CONFIGURED == 'true' && hashFiles('composer.json') != ''))
         continue-on-error: true
         env:
           COMPOSER_AUTH: ${{ secrets.COMPOSER_AUTH }}
@@ -710,7 +714,7 @@ jobs:
           DEPS_INSTALL_OUTCOME: ${{ steps.install-deps.outcome }}
           COMPOSER_INSTALL_LOG: ${{ runner.temp }}/composer-install.log
           IS_STANDALONE_MODULE_REPO: ${{ steps.changed-files.outputs.is_standalone_module_repo }}
-          COMPOSER_AUTH_CONFIGURED: ${{ secrets.COMPOSER_AUTH != '' && 'true' || 'false' }}
+          COMPOSER_AUTH_CONFIGURED: ${{ env.COMPOSER_AUTH_CONFIGURED }}
           PHPSTAN_STEP_OUTCOME: ${{ steps.phpstan.outcome }}
         run: node .code-review-engine/actions/claude-reviewer/src/static-analysis-report.js
 
