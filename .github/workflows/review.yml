@@ -364,7 +364,8 @@ jobs:
 
           # PHP_CodeSniffer 4 cannot load Magento Coding Standard 42 (custom tokenizers and a
           # phpcs ^3.13 constraint). PHPMD 3 and PHPStan 2 match current Magento 2.4.7-2.4.9 and
-          # PHP 8.2-8.5. A project that vendors an older binary is still preferred below.
+          # PHP 8.2-8.5. Laravel may still run a vendored PHPStan binary. Magento switches to
+          # this global PHPStan whenever the generated config loads bitexpert/phpstan-magento.
           packages=( \
             "squizlabs/php_codesniffer:^3.13.6" \
             "phpstan/phpstan:^2.4" \
@@ -539,8 +540,9 @@ jobs:
                 --runtime-set testVersion "${{ inputs.php-version }}" \
                 --report=json \
                 --report-file=phpcs-report.json \
-                "${phpcs_files[@]}"
+                "${phpcs_files[@]}" 2> phpcs.err
           exit_code=$?
+          cat phpcs.err >&2 || true
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           exit 0
 
@@ -573,10 +575,16 @@ jobs:
         if: steps.changed-files.outputs.php_count != '0' && ((steps.changed-files.outputs.is_standalone_module_repo != 'true' && steps.install-deps.outcome != 'failure') || (steps.changed-files.outputs.is_standalone_module_repo == 'true' && steps.install-deps.outcome == 'success' && steps.install-deps.outputs.autoload_present == 'true'))
         run: |
           set +e
+          GLOBAL_COMPOSER_HOME="$(composer global config home)"
+          GLOBAL_PHPSTAN="${GLOBAL_COMPOSER_HOME}/vendor/bin/phpstan"
           PHPSTAN_BIN="phpstan"
+          if [ -x "$GLOBAL_PHPSTAN" ]; then
+            PHPSTAN_BIN="$GLOBAL_PHPSTAN"
+          fi
           if [ -x vendor/bin/phpstan ]; then
             PHPSTAN_BIN="vendor/bin/phpstan"
           fi
+          using_global_phpstan=0
 
           # Laravel repos are analysed on their own terms: a project that has tuned its level
           # or installed Larastan gets its own config instead of a hardcoded level.
@@ -586,6 +594,9 @@ jobs:
           # overriding the level in it. datapowertools ships one purely to silence autoloader
           # cascades, because this workflow often cannot install a full Magento graph.
           # bitexpert/phpstan-magento is added only when vendor/magento/framework is present.
+          # That extension is installed next to global PHPStan 2. A project binary such as
+          # datapowertools' PHPStan 1.12 cannot load those classes, so Magento analysis that
+          # includes the global extension must run the matching global phpstan binary.
           level_args=(--level=6)
           use_config_paths=0
           # shellcheck source=/dev/null
@@ -639,10 +650,11 @@ jobs:
                 level_args=(--configuration="$generated" --level=6)
               fi
               # The extension classes live in the global Composer autoloader.
-              PHPSTAN_BIN="$(composer global config home)/vendor/bin/phpstan"
+              PHPSTAN_BIN="$GLOBAL_PHPSTAN"
+              using_global_phpstan=1
             fi
           elif [ -f vendor/magento/framework/composer.json ]; then
-            extension="$(composer global config home)/vendor/bitexpert/phpstan-magento/extension.neon"
+            extension="${GLOBAL_COMPOSER_HOME}/vendor/bitexpert/phpstan-magento/extension.neon"
             if [ -f "$extension" ]; then
               generated="${RUNNER_TEMP:-/tmp}/zynqa-phpstan.neon"
               {
@@ -660,27 +672,55 @@ jobs:
                 if [ -z "$project_config" ] || ! grep -q 'bitexpert/phpstan-magento' "$project_config"; then
                   echo "    - $extension"
                 fi
+                # phpstan-magento's bootstrap registers Magento factories and proxies. Project
+                # classes still come from Composer. Relative bootstrapFiles resolve against
+                # RUNNER_TEMP, so the autoloader path must be absolute.
+                if [ -f "${GITHUB_WORKSPACE}/vendor/autoload.php" ]; then
+                  echo "parameters:"
+                  echo "    bootstrapFiles:"
+                  echo "        - ${GITHUB_WORKSPACE}/vendor/autoload.php"
+                fi
               } > "$generated"
               # --level=6 still overrides a level inside the included project config.
               # Repositories such as datapowertools rely on that override.
               level_args=(--configuration="$generated" --level=6)
+              # vendor/bin/phpstan on Magento apps is often PHPStan 1.x and does not load
+              # Composer's global vendor directory, so it cannot construct the extension.
+              if [ -x "$GLOBAL_PHPSTAN" ]; then
+                PHPSTAN_BIN="$GLOBAL_PHPSTAN"
+              else
+                PHPSTAN_BIN="phpstan"
+              fi
+              using_global_phpstan=1
               echo "Using bitexpert/phpstan-magento because vendor/magento/framework is installed"
+              echo "Using global PHPStan ($PHPSTAN_BIN) with the Magento extension"
             fi
+          fi
+
+          autoload_args=()
+          if [ "$using_global_phpstan" = "1" ] && [ -f vendor/autoload.php ]; then
+            # Global PHPStan auto-discovers vendor/autoload.php from the working directory.
+            # Pass it explicitly as well so project classes still resolve if discovery is skipped.
+            autoload_args=(-a "${GITHUB_WORKSPACE}/vendor/autoload.php")
+            echo "Loading project autoloader ${GITHUB_WORKSPACE}/vendor/autoload.php"
           fi
 
           if [ "$use_config_paths" = "1" ]; then
             "$PHPSTAN_BIN" analyse \
+              "${autoload_args[@]}" \
               "${level_args[@]}" \
               --no-progress \
-              --error-format=json > phpstan-report.json
+              --error-format=json > phpstan-report.json 2> phpstan.err
           else
             "$PHPSTAN_BIN" analyse \
+              "${autoload_args[@]}" \
               "${level_args[@]}" \
               --no-progress \
               --error-format=json \
-              "${php_files[@]}" > phpstan-report.json
+              "${php_files[@]}" > phpstan-report.json 2> phpstan.err
           fi
           exit_code=$?
+          cat phpstan.err >&2 || true
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           exit 0
 
@@ -706,12 +746,13 @@ jobs:
           php_files=()
           load_nul_list "${RUNNER_TEMP}/php-files.bin" php_files
 
+          : > phpmd.err
           version="$("$PHPMD_BIN" --version 2>&1 || true)"
           if printf '%s' "$version" | grep -Eq 'PHPMD 3| 3\.'; then
             "$PHPMD_BIN" analyze --no-progress --format=xml \
               --reportfile-xml=phpmd-report.xml \
               --ruleset="${GITHUB_WORKSPACE}/.code-review-engine/config/phpmd.xml" \
-              "${php_files[@]}"
+              "${php_files[@]}" 2>> phpmd.err
           else
             # PHPMD 2 takes one comma-separated argument. A comma inside a filename cannot
             # be represented there, so those files are analysed one at a time and merged.
@@ -731,14 +772,14 @@ jobs:
               done
               "$PHPMD_BIN" "$csv" xml \
                 "${GITHUB_WORKSPACE}/.code-review-engine/config/phpmd2.xml" \
-                --reportfile phpmd-report.xml
+                --reportfile phpmd-report.xml 2>> phpmd.err
             else
               printf '%s\n' '<?xml version="1.0"?><pmd>' > phpmd-report.xml
               for php_file in "${php_files[@]}"; do
                 part="$(mktemp)"
                 "$PHPMD_BIN" "$php_file" xml \
                   "${GITHUB_WORKSPACE}/.code-review-engine/config/phpmd2.xml" \
-                  --reportfile "$part" || true
+                  --reportfile "$part" 2>> phpmd.err || true
                 # Keep file elements only; the report parser reads those.
                 sed -n '/<file /,/<\/file>/p' "$part" >> phpmd-report.xml
                 rm -f "$part"
@@ -747,6 +788,7 @@ jobs:
             fi
           fi
           exit_code=$?
+          cat phpmd.err >&2 || true
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           exit 0
 
@@ -791,6 +833,12 @@ jobs:
           IS_STANDALONE_MODULE_REPO: ${{ steps.changed-files.outputs.is_standalone_module_repo }}
           COMPOSER_AUTH_CONFIGURED: ${{ env.COMPOSER_AUTH_CONFIGURED }}
           PHPSTAN_STEP_OUTCOME: ${{ steps.phpstan.outcome }}
+          PHPCS_EXIT_CODE: ${{ steps.phpcs.outputs.exit_code }}
+          PHPSTAN_EXIT_CODE: ${{ steps.phpstan.outputs.exit_code }}
+          PHPMD_EXIT_CODE: ${{ steps.phpmd.outputs.exit_code }}
+          PHPCS_ERROR_LOG: ${{ github.workspace }}/phpcs.err
+          PHPSTAN_ERROR_LOG: ${{ github.workspace }}/phpstan.err
+          PHPMD_ERROR_LOG: ${{ github.workspace }}/phpmd.err
         run: node .code-review-engine/actions/claude-reviewer/src/static-analysis-report.js
 
       - name: Fail on static-analysis findings

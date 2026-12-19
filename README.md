@@ -40,7 +40,7 @@ This check is usually enabled for Magento application repos and disabled for sta
 
 ### Static analysis
 
-Runs only against files changed in the PR, not the whole repository. Findings on unchanged lines, and PHPStan findings in untouched files that a project config still scans, are ignored. A PHPCS, PHPStan, or PHPMD run that exits non-zero with no parsed findings still fails the check, because that usually means the tool crashed. Changed paths are written as NUL-separated lists and passed as separate arguments, so spaces and shell metacharacters in filenames cannot change the command.
+Runs only against files changed in the PR, not the whole repository. Findings on unchanged lines, and PHPStan findings in untouched files that a project config still scans, are ignored. A PHPCS, PHPStan, or PHPMD run that exits non-zero with no parsed findings still fails the check, because that usually means the tool crashed. The sticky summary names each crashed tool, its exit code, and a sanitized stderr excerpt, and it does not claim that no issues were found. Changed paths are written as NUL-separated lists and passed as separate arguments, so spaces and shell metacharacters in filenames cannot change the command.
 
 Standalone Magento module repositories (`composer.json` type `magento2-module`, or type `metapackage` on the Magento stack, and no `app/etc/config.php`) always run PHPCS and PHPMD on changed files. When `COMPOSER_AUTH` is configured and `composer.json` is present, the workflow also bootstraps project dependencies (`composer install` when `composer.lock` exists, otherwise `composer update` with the same flags used for libraries). Before that bootstrap, standalone Magento modules register the Composer repositories from `standalone-composer-repositories` with `composer config --global`, so `magento/framework` and `ogl/*` resolve without rewriting the repository `composer.json`. If that bootstrap creates `vendor/autoload.php`, PHPStan runs, including `bitexpert/phpstan-magento` when `vendor/magento/framework` is installed. If `COMPOSER_AUTH` is empty or the standalone bootstrap fails, PHPStan is skipped cleanly, PHPCS and PHPMD still run, and the summary comment explains why PHPStan was skipped.
 
@@ -58,8 +58,8 @@ Tools, installed by the workflow when the project does not already vendor them:
 |---|---|---|
 | PHP_CodeSniffer | `^3.13.6` | 4.x cannot load Magento Coding Standard 42 |
 | Magento Coding Standard | `^42` | Magento stack only. Includes PSR-12 rules used by Magento |
-| PHPStan | `^2.4` | Level 6 for Magento. Laravel uses the project's own config. On standalone Magento module repositories, PHPStan runs only after a successful `COMPOSER_AUTH` dependency bootstrap |
-| bitexpert/phpstan-magento | `^0.45` | Included only when `vendor/magento/framework` is installed |
+| PHPStan | `^2.4` | Level 6 for Magento. Laravel uses the project's own config and may run `vendor/bin/phpstan`. Magento analysis that loads the global `bitexpert/phpstan-magento` extension runs the global PHPStan 2 binary, even when the project vendors PHPStan 1.x, and still loads `vendor/autoload.php`. On standalone Magento module repositories, PHPStan runs only after a successful `COMPOSER_AUTH` dependency bootstrap |
+| bitexpert/phpstan-magento | `^0.45` | Included only when `vendor/magento/framework` is installed. Loaded by the global PHPStan install that matches this extension |
 | PHPMD | `^3.0` | Curated rules in `config/phpmd.xml`. A vendored PHPMD 2 binary still runs, via `config/phpmd2.xml`. Runs on Magento application and standalone module repositories |
 | Laravel Pint | `^1.30` | Laravel stack fallback when the project has no Pint. PHP 8.2 resolves the newest 8.2-compatible release; PHP 8.3+ gets the current 1.x |
 

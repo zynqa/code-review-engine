@@ -408,6 +408,131 @@ function buildStandalonePhpstanSkipNotice({
   return ':information_source: PHPStan was skipped for this standalone Magento module repository because dependency bootstrap finished without `vendor/autoload.php`. PHPCS and PHPMD still ran.\n\n';
 }
 
+const TOOL_ERROR_EXCERPT_LIMIT = 800;
+
+const STATIC_ANALYSIS_TOOLS = [
+  { key: 'phpcs', label: 'PHPCS', report: 'phpcs-report.json' },
+  { key: 'phpstan', label: 'PHPStan', report: 'phpstan-report.json' },
+  { key: 'phpmd', label: 'PHPMD', report: 'phpmd-report.xml' },
+];
+
+function isNonZeroExit(exitCode) {
+  return exitCode !== undefined && exitCode !== null && String(exitCode) !== '' && String(exitCode) !== '0';
+}
+
+function readToolErrorLog(logPath) {
+  if (!logPath || !fs.existsSync(logPath)) {
+    return '';
+  }
+  return fs.readFileSync(logPath, 'utf8');
+}
+
+function extractToolErrorSnippet(logText) {
+  const sanitized = redactComposerSecrets(logText).replace(/\r\n/g, '\n').trim();
+  if (!sanitized) {
+    return '';
+  }
+
+  const lines = sanitized
+    .split('\n')
+    .map((line) => line.replace(/\s+$/g, ''))
+    .filter((line) => line.trim() !== '');
+  const excerpt = lines.slice(-16).join('\n').trim();
+  if (excerpt.length <= TOOL_ERROR_EXCERPT_LIMIT) {
+    return excerpt;
+  }
+  return `${excerpt.slice(0, TOOL_ERROR_EXCERPT_LIMIT).trim()}\n…`;
+}
+
+function phpstanReportIsValid(reportPath) {
+  if (!reportHasContent(reportPath)) {
+    return false;
+  }
+  try {
+    const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    return Boolean(report) && typeof report === 'object';
+  } catch (error) {
+    return false;
+  }
+}
+
+function phpcsReportIsValid(reportPath) {
+  if (!reportHasContent(reportPath)) {
+    return false;
+  }
+  try {
+    const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    return Boolean(report) && typeof report === 'object' && report.files && typeof report.files === 'object';
+  } catch (error) {
+    return false;
+  }
+}
+
+function phpmdReportIsValid(reportPath) {
+  if (!reportHasContent(reportPath)) {
+    return false;
+  }
+  return /<pmd[\s>]/.test(fs.readFileSync(reportPath, 'utf8'));
+}
+
+function reportIsValid(toolKey, reportPath) {
+  if (toolKey === 'phpstan') return phpstanReportIsValid(reportPath);
+  if (toolKey === 'phpcs') return phpcsReportIsValid(reportPath);
+  if (toolKey === 'phpmd') return phpmdReportIsValid(reportPath);
+  return reportHasContent(reportPath);
+}
+
+function collectToolCrashes({
+  reportsDir,
+  exitCodes = {},
+  parsedFindings = {},
+  logs = {},
+} = {}) {
+  const crashes = [];
+  const directory = reportsDir || process.cwd();
+
+  for (const tool of STATIC_ANALYSIS_TOOLS) {
+    const exitCode = exitCodes[tool.key];
+    if (!isNonZeroExit(exitCode)) {
+      continue;
+    }
+
+    const reportPath = path.join(directory, tool.report);
+    const parsedCount = Number(parsedFindings[tool.key] || 0);
+    const validReport = reportIsValid(tool.key, reportPath);
+    if (validReport && parsedCount > 0) {
+      continue;
+    }
+
+    crashes.push({
+      tool: tool.label,
+      exitCode: String(exitCode),
+      stderr: extractToolErrorSnippet(readToolErrorLog(logs[tool.key])),
+    });
+  }
+
+  return crashes;
+}
+
+function buildToolCrashNotice(crashes) {
+  if (!Array.isArray(crashes) || crashes.length === 0) {
+    return '';
+  }
+
+  let body = '';
+  for (const crash of crashes) {
+    const tool = crash.tool || 'A static-analysis tool';
+    const exitCode = crash.exitCode === undefined || crash.exitCode === null || crash.exitCode === ''
+      ? 'unknown'
+      : String(crash.exitCode);
+    body += `:warning: Static analysis tool **${tool}** crashed (exit code ${exitCode}) and did not produce a valid report.\n\n`;
+    if (crash.stderr) {
+      body += `\`\`\`\n${crash.stderr}\n\`\`\`\n\n`;
+    }
+  }
+  return body;
+}
+
 function buildSummary(findings, depsInstallOutcome, audit = {}, context = {}) {
   const toolCounts = countByTool(findings);
   const total = findings.length;
@@ -416,6 +541,7 @@ function buildSummary(findings, depsInstallOutcome, audit = {}, context = {}) {
   const isStandalone = context.isStandaloneModuleRepo === true || context.isStandaloneModuleRepo === 'true';
   const composerAuthConfigured = context.composerAuthConfigured === true || context.composerAuthConfigured === 'true';
   const phpstanOutcome = context.phpstanOutcome || '';
+  const toolCrashes = Array.isArray(context.toolCrashes) ? context.toolCrashes : [];
 
   let body = `${marker}\n## Static Analysis Summary\n\n`;
 
@@ -427,6 +553,10 @@ function buildSummary(findings, depsInstallOutcome, audit = {}, context = {}) {
       depsInstallOutcome,
       composerInstallLog,
     });
+  }
+
+  if (toolCrashes.length > 0) {
+    body += buildToolCrashNotice(toolCrashes);
   }
 
   if (audit.unavailable) {
@@ -441,6 +571,10 @@ function buildSummary(findings, depsInstallOutcome, audit = {}, context = {}) {
   }
 
   if (total === 0) {
+    if (toolCrashes.length > 0) {
+      body += 'Static analysis did not complete, so this run cannot report a clean result.\n';
+      return body;
+    }
     body += 'No static-analysis issues were found.\n';
     return body;
   }
@@ -695,7 +829,7 @@ function setOutput(name, value) {
 }
 
 function reportHasContent(filePath) {
-  if (!fs.existsSync(filePath)) return false;
+  if (!filePath || !fs.existsSync(filePath)) return false;
   return fs.readFileSync(filePath, 'utf8').trim().length > 0;
 }
 
@@ -758,11 +892,30 @@ async function main() {
   findings.forEach(emitAnnotation);
   const inlineCommentsPosted = await postInlineComments(findings);
 
+  const toolCrashes = collectToolCrashes({
+    reportsDir,
+    exitCodes: {
+      phpcs: process.env.PHPCS_EXIT_CODE,
+      phpstan: process.env.PHPSTAN_EXIT_CODE,
+      phpmd: process.env.PHPMD_EXIT_CODE,
+    },
+    parsedFindings: {
+      phpcs: outputs.phpcs_parsed_findings,
+      phpstan: outputs.phpstan_parsed_findings,
+      phpmd: outputs.phpmd_parsed_findings,
+    },
+    logs: {
+      phpcs: process.env.PHPCS_ERROR_LOG,
+      phpstan: process.env.PHPSTAN_ERROR_LOG,
+      phpmd: process.env.PHPMD_ERROR_LOG,
+    },
+  });
   const summary = buildSummary(findings, depsInstallOutcome, audit, {
     composerInstallLog: readComposerInstallLog(process.env.COMPOSER_INSTALL_LOG || ''),
     isStandaloneModuleRepo: process.env.IS_STANDALONE_MODULE_REPO || '',
     composerAuthConfigured: process.env.COMPOSER_AUTH_CONFIGURED || '',
     phpstanOutcome: process.env.PHPSTAN_STEP_OUTCOME || '',
+    toolCrashes,
   });
   await upsertSummaryComment(summary);
 
@@ -793,6 +946,8 @@ module.exports = {
   composerErrorLooksLikeVersionConflict,
   readComposerInstallLog,
   buildSummary,
+  collectToolCrashes,
+  extractToolErrorSnippet,
   assembleStaticAnalysisReport,
   toolExitFailsBackstop,
   reportHasContent,
