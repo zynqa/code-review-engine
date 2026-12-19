@@ -33,6 +33,14 @@ if [ ! -f "$project/vendor/laravel/framework/composer.json" ]; then
   exit 0
 fi
 
+# A library can vendor laravel/framework without being an application. Larastan
+# expects LARAVEL_VERSION from a real app bootstrap or Orchestra Testbench.
+if [ ! -f "$project/bootstrap/app.php" ] && [ ! -d "$project/vendor/orchestra/testbench" ]; then
+  emit action keep
+  emit reason "not a Laravel application (no bootstrap/app.php or orchestra/testbench)"
+  exit 0
+fi
+
 already=0
 if [ -d "$project/vendor/larastan/larastan" ] || [ -d "$project/vendor/nunomaduro/larastan" ]; then
   already=1

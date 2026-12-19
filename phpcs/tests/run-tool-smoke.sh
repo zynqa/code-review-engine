@@ -125,4 +125,54 @@ foreach ($files as $file) {
 echo "ok - XML rulesets are well formed\n";
 ' "$ROOT_DIR"
 
+# PHPStan resolves includes relative to the generated file. A config written to a
+# temp directory must include the project file by absolute path.
+neon_project="$(mktemp -d)"
+neon_temp="$(mktemp -d)"
+cat > "$neon_project/Sample.php" << 'PHP'
+<?php
+declare(strict_types=1);
+function sample_add(int $left, int $right): int { return $left + $right; }
+PHP
+for config_name in phpstan.neon phpstan.neon.dist; do
+  cat > "$neon_project/$config_name" << 'NEON'
+parameters:
+    level: 6
+    paths:
+        - Sample.php
+NEON
+  relative_config="$neon_temp/relative-${config_name}.neon"
+  absolute_config="$neon_temp/absolute-${config_name}.neon"
+  printf 'includes:\n    - %s\n' "$config_name" > "$relative_config"
+  printf 'includes:\n    - %s/%s\n' "$neon_project" "$config_name" > "$absolute_config"
+
+  set +e
+  relative_output="$("$PHPSTAN_BIN" analyse --configuration="$relative_config" --no-progress --error-format=json 2>&1)"
+  relative_status=$?
+  absolute_output="$(cd "$neon_project" && "$PHPSTAN_BIN" analyse --configuration="$absolute_config" --no-progress --error-format=json 2>/dev/null)"
+  absolute_status=$?
+  set -e
+
+  if [ "$relative_status" -eq 0 ] || ! printf '%s' "$relative_output" | grep -q 'missing or is not readable'; then
+    echo "not ok - relative include of $config_name from a temp neon should fail" >&2
+    printf '%s\n' "$relative_output" >&2
+    exit 1
+  fi
+  echo "ok - relative include of $config_name from a temp neon fails"
+
+  if [ "$absolute_status" -ne 0 ]; then
+    echo "not ok - absolute include of $config_name from a temp neon should analyse the project" >&2
+    printf '%s\n' "$absolute_output" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$absolute_output" | php -r '$j=json_decode(stream_get_contents(STDIN), true); exit(is_array($j) && isset($j["files"]) && ($j["totals"]["file_errors"] ?? 1) === 0 ? 0 : 1);'; then
+    echo "not ok - absolute include of $config_name did not analyse the project paths" >&2
+    printf '%s\n' "$absolute_output" >&2
+    exit 1
+  fi
+  echo "ok - absolute include of $config_name from a temp neon analyses the project"
+  rm -f "$neon_project/$config_name"
+done
+rm -rf "$neon_project" "$neon_temp"
+
 echo "Static-analysis smoke passed"

@@ -74,11 +74,57 @@ function parsePhpcs(reportPath) {
   return findings;
 }
 
+function phpstanConfigFinding(message) {
+  return {
+    tool: 'PHPStan',
+    path: 'phpstan.neon',
+    line: 1,
+    message,
+    rule: 'PHPStan configuration',
+    level: 'error',
+    configError: true,
+  };
+}
+
 function parsePhpstan(reportPath) {
-  const report = readJson(reportPath);
-  if (!report || !report.files) return [];
+  if (!fs.existsSync(reportPath)) return [];
+
+  const raw = fs.readFileSync(reportPath, 'utf8').trim();
+  if (!raw) return [];
+
+  let report;
+  try {
+    report = JSON.parse(raw);
+  } catch (error) {
+    return [phpstanConfigFinding(`PHPStan did not return JSON: ${raw.slice(0, 500)}`)];
+  }
+
+  if (!report || typeof report !== 'object') {
+    return [phpstanConfigFinding('PHPStan returned an unexpected report.')];
+  }
 
   const findings = [];
+  const topLevelErrors = [];
+  if (Array.isArray(report.errors)) {
+    topLevelErrors.push(...report.errors);
+  }
+  if (Array.isArray(report.raw)) {
+    topLevelErrors.push(...report.raw);
+  }
+  for (const error of topLevelErrors) {
+    const message = typeof error === 'string' ? error : (error && error.message) || JSON.stringify(error);
+    if (message) {
+      findings.push(phpstanConfigFinding(message));
+    }
+  }
+
+  if (!report.files || typeof report.files !== 'object' || Array.isArray(report.files)) {
+    if (findings.length === 0) {
+      findings.push(phpstanConfigFinding('PHPStan report did not contain file results.'));
+    }
+    return findings;
+  }
+
   for (const [filePath, fileReport] of Object.entries(report.files)) {
     const relativePath = normalizePath(filePath);
     for (const message of fileReport.messages || []) {
@@ -510,13 +556,18 @@ async function main() {
   const depsInstallOutcome = process.env.DEPS_INSTALL_OUTCOME || '';
   const changedLinesByPath = await fetchChangedLinesByPath();
   const audit = parseComposerAudit(path.join(reportsDir, 'composer-audit.json'));
+  const phpstanFindings = parsePhpstan(path.join(reportsDir, 'phpstan-report.json'));
+  const phpcsFindings = parsePhpcs(path.join(reportsDir, 'phpcs-report.json'));
+  const phpmdFindings = parsePhpmd(path.join(reportsDir, 'phpmd-report.xml'));
+  const phpstanConfigErrors = phpstanFindings.filter((finding) => finding.configError);
   const findings = [
     ...filterFindingsToChangedLines(dedupeFindings([
-      ...parsePhpcs(path.join(reportsDir, 'phpcs-report.json')),
-      ...parsePhpstan(path.join(reportsDir, 'phpstan-report.json')),
-      ...parsePhpmd(path.join(reportsDir, 'phpmd-report.xml')),
+      ...phpcsFindings,
+      ...phpstanFindings.filter((finding) => !finding.configError),
+      ...phpmdFindings,
     ]).filter((finding) => finding.path && finding.line), changedLinesByPath),
-    // Lockfile advisories are about the dependency set, not a changed PHP line.
+    // Config errors and lockfile advisories are not tied to a changed PHP line.
+    ...phpstanConfigErrors,
     ...audit.findings,
   ];
 
@@ -528,6 +579,9 @@ async function main() {
 
   setOutput('total_findings', findings.length);
   setOutput('has_findings', findings.length > 0 ? 'true' : 'false');
+  setOutput('phpcs_findings', String(findings.filter((finding) => finding.tool === 'PHPCS').length));
+  setOutput('phpstan_findings', String(findings.filter((finding) => finding.tool === 'PHPStan').length));
+  setOutput('phpmd_findings', String(findings.filter((finding) => finding.tool === 'PHPMD').length));
   setOutput('inline_comments_posted', inlineCommentsPosted);
 }
 

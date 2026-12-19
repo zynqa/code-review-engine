@@ -23,6 +23,8 @@ make_project() {
   printf '%s\n' '{"name":"laravel/framework"}' > "$dir/vendor/laravel/framework/composer.json"
   printf '%s\n' "{\"packages\":[{\"name\":\"laravel/framework\",\"version\":\"v${laravel_version}\"}]}" > "$dir/vendor/composer/installed.json"
   printf '%s\n' '{"name":"example/app"}' > "$dir/composer.json"
+  mkdir -p "$dir/bootstrap"
+  printf '%s\n' '<?php' > "$dir/bootstrap/app.php"
 }
 
 fake_phpstan() {
@@ -59,6 +61,17 @@ assert_contains "Laravel 12 without Larastan is eligible" "$out" "action=inject"
 
 out="$(STACK=magento PHPSTAN_BIN="$tmp/phpstan" PROJECT_DIR="$tmp/inject" SKIP_INSTALL=1 bash "$SCRIPT")"
 assert_contains "Magento stack does not inject Larastan" "$out" "action=keep"
+
+make_project "$tmp/library" "12.5.0"
+rm -rf "$tmp/library/bootstrap"
+out="$(STACK=laravel PHPSTAN_BIN="$tmp/phpstan" PROJECT_DIR="$tmp/library" SKIP_INSTALL=1 bash "$SCRIPT")"
+assert_contains "a library that only vendors laravel/framework does not inject Larastan" "$out" "action=keep"
+
+make_project "$tmp/testbench" "12.5.0"
+rm -rf "$tmp/testbench/bootstrap"
+mkdir -p "$tmp/testbench/vendor/orchestra/testbench"
+out="$(STACK=laravel PHPSTAN_BIN="$tmp/phpstan" PROJECT_DIR="$tmp/testbench" SKIP_INSTALL=1 bash "$SCRIPT")"
+assert_contains "Orchestra Testbench counts as a Laravel application" "$out" "action=inject"
 
 # Path loader: spaces and shell metacharacters stay one argument.
 # shellcheck source=scripts/load-changed-files.sh

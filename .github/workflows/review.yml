@@ -524,7 +524,8 @@ jobs:
                 if [ "$use_config_paths" = "1" ]; then
                   for config in phpstan.neon phpstan.neon.dist phpstan.dist.neon; do
                     if [ -f "$config" ]; then
-                      echo "    - $config"
+                      # PHPStan resolves includes relative to this generated file, which lives in RUNNER_TEMP.
+                      echo "    - ${GITHUB_WORKSPACE}/${config}"
                       break
                     fi
                   done
@@ -549,7 +550,8 @@ jobs:
                 for config in phpstan.neon phpstan.neon.dist phpstan.dist.neon; do
                   if [ -f "$config" ]; then
                     project_config="$config"
-                    echo "    - $config"
+                    # PHPStan resolves includes relative to this generated file, which lives in RUNNER_TEMP.
+                    echo "    - ${GITHUB_WORKSPACE}/${config}"
                     break
                   fi
                 done
@@ -720,6 +722,23 @@ jobs:
 
             if [ -n "$code" ] && [ "$code" != "0" ] && [ ! -s "$report" ]; then
               echo "Static analysis tool $tool exited with code $code and did not produce a report."
+              exit 1
+            fi
+
+            # A crash can still write JSON or text. If the tool failed and the report
+            # recorded no findings for it, the analysis did not complete.
+            findings_for_tool="${{ steps.static-report.outputs.phpstan_findings }}"
+            case "$tool" in
+              phpcs) findings_for_tool="${{ steps.static-report.outputs.phpcs_findings }}" ;;
+              phpmd) findings_for_tool="${{ steps.static-report.outputs.phpmd_findings }}" ;;
+            esac
+            if [ -n "$code" ] && [ "$code" != "0" ] && [ "${findings_for_tool:-0}" = "0" ]; then
+              echo "Static analysis tool $tool exited with code $code and the report contained no findings."
+              echo "This usually means the tool failed before it analysed the changed files. See the $tool step output."
+              if [ -s "$report" ]; then
+                echo "----- $report -----"
+                cat "$report"
+              fi
               exit 1
             fi
           done
