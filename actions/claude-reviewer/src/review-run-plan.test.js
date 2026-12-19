@@ -209,6 +209,39 @@ test('previous success ignores the current run, other workflows, and failed conc
   }, current), false);
 });
 
+function reviewRun(overrides = {}) {
+  return {
+    id: 1,
+    run_number: 1,
+    created_at: '2026-12-19T10:00:00Z',
+    name: 'Code Review',
+    event: 'pull_request',
+    status: 'completed',
+    conclusion: 'success',
+    ...overrides,
+  };
+}
+
+async function previousSuccessFromRuns(pages) {
+  let pageIndex = 0;
+  return findPreviousSuccessfulReview({
+    token: 'token',
+    owner: 'zynqa',
+    repo: 'datapowertools',
+    headSha: 'abc123',
+    currentRunId: 99,
+    workflowName: 'Code Review',
+    request: async () => {
+      const page = pages[pageIndex] || { workflow_runs: [], link: '' };
+      pageIndex += 1;
+      return {
+        data: { workflow_runs: page.workflow_runs },
+        link: page.link || '',
+      };
+    },
+  });
+}
+
 test('findPreviousSuccessfulReview paginates workflow runs for the head SHA', async () => {
   const requests = [];
   const found = await findPreviousSuccessfulReview({
@@ -224,8 +257,8 @@ test('findPreviousSuccessfulReview paginates workflow runs for the head SHA', as
         return {
           data: {
             workflow_runs: [
-              { id: 99, name: 'Code Review', event: 'pull_request', conclusion: 'success' },
-              { id: 50, name: 'Code Review', event: 'pull_request', conclusion: 'failure' },
+              reviewRun({ id: 99, run_number: 3, conclusion: 'success' }),
+              reviewRun({ id: 50, run_number: 2, conclusion: 'failure' }),
             ],
           },
           link: '<https://api.github.com/repos/zynqa/datapowertools/actions/runs?page=2>; rel="next"',
@@ -235,7 +268,7 @@ test('findPreviousSuccessfulReview paginates workflow runs for the head SHA', as
       return {
         data: {
           workflow_runs: [
-            { id: 40, name: 'Code Review', event: 'pull_request', conclusion: 'success' },
+            reviewRun({ id: 40, run_number: 1, conclusion: 'success' }),
           ],
         },
         link: '',
@@ -243,7 +276,7 @@ test('findPreviousSuccessfulReview paginates workflow runs for the head SHA', as
     },
   });
 
-  assert.equal(found, true);
+  assert.equal(found, false);
   assert.equal(requests.length, 2);
   assert.match(requests[0], /head_sha=abc123/);
 });
@@ -262,6 +295,109 @@ test('findPreviousSuccessfulReview returns false when no prior successful review
     }),
   });
   assert.equal(found, false);
+});
+
+test('older success and newer failure on the same SHA force a full ready_for_review', async () => {
+  const previousSuccess = await previousSuccessFromRuns([{
+    workflow_runs: [
+      reviewRun({ id: 10, run_number: 1, created_at: '2026-12-19T10:00:00Z', conclusion: 'success' }),
+      reviewRun({ id: 20, run_number: 2, created_at: '2026-12-19T11:00:00Z', conclusion: 'failure' }),
+    ],
+  }]);
+  const plan = planReviewRun({
+    action: 'ready_for_review',
+    previousSuccess,
+    enablePrValidation: true,
+  });
+
+  assert.equal(previousSuccess, false);
+  assert.equal(plan.runHeavy, true);
+  assert.equal(plan.runPrValidation, true);
+  assert.equal(plan.heavyAlreadyPassed, false);
+});
+
+test('older success and newer failure on the same SHA force a full reopened review', async () => {
+  const previousSuccess = await previousSuccessFromRuns([{
+    workflow_runs: [
+      reviewRun({ id: 10, run_number: 1, conclusion: 'success' }),
+      reviewRun({ id: 20, run_number: 2, conclusion: 'failure' }),
+    ],
+  }]);
+  const plan = planReviewRun({
+    action: 'reopened',
+    previousSuccess,
+    enablePrValidation: true,
+  });
+
+  assert.equal(previousSuccess, false);
+  assert.equal(plan.runHeavy, true);
+  assert.equal(plan.runPrValidation, true);
+  assert.equal(plan.heavyAlreadyPassed, false);
+});
+
+test('older success and newer cancelled run on the same SHA force a full ready_for_review', async () => {
+  const previousSuccess = await previousSuccessFromRuns([{
+    workflow_runs: [
+      reviewRun({ id: 10, run_number: 1, conclusion: 'success' }),
+      reviewRun({ id: 20, run_number: 2, conclusion: 'cancelled' }),
+    ],
+  }]);
+  const plan = planReviewRun({
+    action: 'ready_for_review',
+    previousSuccess,
+    enablePrValidation: true,
+  });
+
+  assert.equal(previousSuccess, false);
+  assert.equal(plan.runHeavy, true);
+  assert.equal(plan.runPrValidation, true);
+  assert.equal(plan.heavyAlreadyPassed, false);
+});
+
+test('older failure and newer success on the same SHA skip heavy checks on ready_for_review', async () => {
+  const previousSuccess = await previousSuccessFromRuns([{
+    workflow_runs: [
+      reviewRun({ id: 10, run_number: 1, conclusion: 'failure' }),
+      reviewRun({ id: 20, run_number: 2, conclusion: 'success' }),
+    ],
+  }]);
+  const plan = planReviewRun({
+    action: 'ready_for_review',
+    previousSuccess,
+    enablePrValidation: true,
+  });
+
+  assert.equal(previousSuccess, true);
+  assert.equal(plan.runHeavy, false);
+  assert.equal(plan.heavyAlreadyPassed, true);
+  assert.equal(plan.runAutoMerge, true);
+});
+
+test('out-of-order and paginated runs still select the latest completed run', async () => {
+  const previousSuccess = await previousSuccessFromRuns([
+    {
+      workflow_runs: [
+        reviewRun({ id: 40, run_number: 1, created_at: '2026-12-19T10:00:00Z', conclusion: 'success' }),
+        reviewRun({ id: 99, run_number: 4, created_at: '2026-12-19T13:00:00Z', status: 'in_progress', conclusion: null }),
+      ],
+      link: '<https://api.github.com/repos/zynqa/datapowertools/actions/runs?page=2>; rel="next"',
+    },
+    {
+      workflow_runs: [
+        reviewRun({ id: 70, run_number: 3, created_at: '2026-12-19T12:00:00Z', conclusion: 'failure' }),
+        reviewRun({ id: 55, run_number: 2, created_at: '2026-12-19T11:00:00Z', conclusion: 'success' }),
+      ],
+    },
+  ]);
+  const plan = planReviewRun({
+    action: 'ready_for_review',
+    previousSuccess,
+    enablePrValidation: true,
+  });
+
+  assert.equal(previousSuccess, false);
+  assert.equal(plan.runHeavy, true);
+  assert.equal(plan.heavyAlreadyPassed, false);
 });
 
 test('writeOutputs records the plan for later workflow steps', () => {
@@ -296,4 +432,5 @@ test('review workflow consolidates jobs, cancels superseded runs, and plans same
   assert.match(workflow, /steps\.plan\.outputs\.heavy_already_passed == 'true'/);
   assert.match(workflow, /github\.event\.pull_request\.draft != true/);
   assert.match(workflow, /actions: read/);
+  assert.doesNotMatch(workflow, /checks: read/);
 });

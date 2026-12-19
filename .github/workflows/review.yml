@@ -136,7 +136,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
-      checks: read
       contents: write
       issues: write
       pull-requests: write

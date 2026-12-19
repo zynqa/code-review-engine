@@ -1,8 +1,9 @@
 'use strict';
 
-// Decide whether a pull_request event needs a full review or can reuse a
-// previous successful run on the same head SHA. Heavy analysis is skipped only
-// when that SHA already passed; auto-merge still runs for ready_for_review.
+// Decide whether a pull_request event needs a full review or can reuse the
+// latest completed run on the same head SHA. Heavy analysis is skipped only
+// when that latest completed run succeeded; a later failure, cancel, or
+// unfinished SHA forces a full review. Auto-merge still runs for ready_for_review.
 
 const WORKFLOW_RUNS_PAGE_SIZE = 100;
 const MAX_WORKFLOW_RUN_PAGES = 10;
@@ -94,7 +95,7 @@ function planReviewRun({
   };
 }
 
-function isSuccessfulPriorReviewRun(run, { currentRunId, workflowName }) {
+function isCompletedPriorReviewRun(run, { currentRunId, workflowName }) {
   if (!run || typeof run !== 'object') {
     return false;
   }
@@ -107,15 +108,44 @@ function isSuccessfulPriorReviewRun(run, { currentRunId, workflowName }) {
     return false;
   }
 
-  if (run.conclusion !== 'success') {
-    return false;
-  }
-
   if (workflowName && run.name && run.name !== workflowName) {
     return false;
   }
 
-  return true;
+  if (run.status && run.status !== 'completed') {
+    return false;
+  }
+
+  return Boolean(run.conclusion);
+}
+
+function isSuccessfulPriorReviewRun(run, { currentRunId, workflowName }) {
+  return isCompletedPriorReviewRun(run, { currentRunId, workflowName })
+    && run.conclusion === 'success';
+}
+
+function compareReviewRunsNewestFirst(left, right) {
+  const leftRunNumber = Number(left?.run_number);
+  const rightRunNumber = Number(right?.run_number);
+  if (Number.isFinite(leftRunNumber) && Number.isFinite(rightRunNumber) && leftRunNumber !== rightRunNumber) {
+    return rightRunNumber - leftRunNumber;
+  }
+
+  const leftCreated = Date.parse(left?.created_at || '') || 0;
+  const rightCreated = Date.parse(right?.created_at || '') || 0;
+  if (leftCreated !== rightCreated) {
+    return rightCreated - leftCreated;
+  }
+
+  return (Number(right?.id) || 0) - (Number(left?.id) || 0);
+}
+
+function latestCompletedPriorReviewRun(runs, match) {
+  const completed = (Array.isArray(runs) ? runs : [])
+    .filter((run) => isCompletedPriorReviewRun(run, match))
+    .sort(compareReviewRunsNewestFirst);
+
+  return completed[0] || null;
 }
 
 async function githubRequest(url, token) {
@@ -157,17 +187,22 @@ async function findPreviousSuccessfulReview({
   }
 
   let url = `https://api.github.com/repos/${owner}/${repo}/actions/runs?head_sha=${encodeURIComponent(headSha)}&event=pull_request&per_page=${WORKFLOW_RUNS_PAGE_SIZE}`;
+  const matchingRuns = [];
+  const match = { currentRunId, workflowName };
 
   for (let page = 0; page < MAX_WORKFLOW_RUN_PAGES && url; page += 1) {
     const { data, link } = await request(url, token);
     const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
-    if (runs.some((run) => isSuccessfulPriorReviewRun(run, { currentRunId, workflowName }))) {
-      return true;
-    }
+    matchingRuns.push(...runs);
     url = nextPageUrl(link);
+    if (page === MAX_WORKFLOW_RUN_PAGES - 1 && url) {
+      // An unseen later page could hold a newer failure or cancel. Fail closed.
+      return false;
+    }
   }
 
-  return false;
+  const latest = latestCompletedPriorReviewRun(matchingRuns, match);
+  return Boolean(latest && latest.conclusion === 'success');
 }
 
 function writeOutputs(plan, outputPath = process.env.GITHUB_OUTPUT) {
@@ -244,7 +279,10 @@ module.exports = {
   baseChanged,
   titleOrBodyChanged,
   planReviewRun,
+  isCompletedPriorReviewRun,
   isSuccessfulPriorReviewRun,
+  compareReviewRunsNewestFirst,
+  latestCompletedPriorReviewRun,
   findPreviousSuccessfulReview,
   writeOutputs,
 };
