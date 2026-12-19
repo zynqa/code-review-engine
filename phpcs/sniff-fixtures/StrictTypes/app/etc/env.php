@@ -1,0 +1,2 @@
+<?php // sniff-fixture
+return [];

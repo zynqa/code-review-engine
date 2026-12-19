@@ -31,13 +31,26 @@ class ForbiddenRuntimeFunctionsSniff implements Sniff
 
     public function register()
     {
-        return [T_STRING, T_EXIT, T_VARIABLE];
+        $tokens = [T_STRING, T_EXIT, T_EVAL, T_VARIABLE, T_NAME_FULLY_QUALIFIED, T_NAME_QUALIFIED];
+        if (defined('T_NAME_RELATIVE')) {
+            $tokens[] = T_NAME_RELATIVE;
+        }
+
+        return $tokens;
     }
 
     public function process(File $phpcsFile, $stackPtr)
     {
         $tokens = $phpcsFile->getTokens();
         $token = $tokens[$stackPtr];
+        $previous = $phpcsFile->findPrevious(T_WHITESPACE, $stackPtr - 1, null, true);
+        if ($previous !== false && $tokens[$previous]['content'] === '@') {
+            $phpcsFile->addError(
+                'Do not suppress errors with @; handle the failure explicitly.',
+                $previous,
+                'SilencedError'
+            );
+        }
 
         if ($token['code'] === T_EXIT) {
             $phpcsFile->addError(
@@ -48,31 +61,37 @@ class ForbiddenRuntimeFunctionsSniff implements Sniff
             return;
         }
 
-        $prevPtr = $phpcsFile->findPrevious(T_WHITESPACE, $stackPtr - 1, null, true);
-        if ($prevPtr !== false && $tokens[$prevPtr]['content'] === '@') {
-            $phpcsFile->addError(
-                'Do not suppress errors with @; handle the failure explicitly.',
-                $prevPtr,
-                'SilencedError'
-            );
+        if ($token['code'] === T_EVAL) {
+            if (isset($this->forbiddenFunctions['eval'])) {
+                $phpcsFile->addError(
+                    $this->forbiddenFunctions['eval'],
+                    $stackPtr,
+                    'ForbiddenFunction'
+                );
+            }
+            return;
         }
 
         if ($token['code'] === T_VARIABLE) {
             return;
         }
 
-        $functionName = strtolower($token['content']);
+        $functionName = strtolower(ltrim($token['content'], '\\'));
+        $separator = strrpos($functionName, '\\');
+        if ($separator !== false) {
+            $functionName = substr($functionName, $separator + 1);
+        }
+
         if (!isset($this->forbiddenFunctions[$functionName])) {
             return;
         }
 
-        $prevPtr = $phpcsFile->findPrevious(T_WHITESPACE, $stackPtr - 1, null, true);
-        if ($prevPtr !== false && in_array($tokens[$prevPtr]['code'], [T_OBJECT_OPERATOR, T_DOUBLE_COLON, T_FUNCTION], true)) {
+        if ($previous !== false && $this->isCallQualifier($tokens[$previous]['code'])) {
             return;
         }
 
-        $nextPtr = $phpcsFile->findNext(T_WHITESPACE, $stackPtr + 1, null, true);
-        if ($nextPtr === false || $tokens[$nextPtr]['code'] !== T_OPEN_PARENTHESIS) {
+        $next = $phpcsFile->findNext(T_WHITESPACE, $stackPtr + 1, null, true);
+        if ($next === false || $tokens[$next]['code'] !== T_OPEN_PARENTHESIS) {
             return;
         }
 
@@ -81,5 +100,18 @@ class ForbiddenRuntimeFunctionsSniff implements Sniff
             $stackPtr,
             'ForbiddenFunction'
         );
+    }
+
+    /**
+     * @param int|string $code
+     */
+    private function isCallQualifier($code): bool
+    {
+        $qualifiers = [T_OBJECT_OPERATOR, T_DOUBLE_COLON, T_FUNCTION];
+        if (defined('T_NULLSAFE_OBJECT_OPERATOR')) {
+            $qualifiers[] = T_NULLSAFE_OBJECT_OPERATOR;
+        }
+
+        return in_array($code, $qualifiers, true);
     }
 }

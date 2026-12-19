@@ -6,6 +6,10 @@ on:
       - 'actions/claude-reviewer/**'
       - '.github/workflows/review.yml'
       - '.github/workflows/reviewer-unit-tests.yml'
+      - 'phpcs/**'
+      - 'config/**'
+      - 'fixtures/**'
+      - 'scripts/**'
 
 jobs:
   unit-tests:
@@ -16,12 +20,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
 
       - name: Install dependencies
         working-directory: actions/claude-reviewer
@@ -30,3 +34,54 @@ jobs:
       - name: Run unit tests
         working-directory: actions/claude-reviewer
         run: npm test
+
+      - name: Validate workflow and config files
+        run: |
+          node -e '
+            const fs = require("fs");
+            const yaml = require("./actions/claude-reviewer/node_modules/js-yaml");
+            yaml.load(fs.readFileSync("config/severity-rules.yml", "utf8"));
+            for (const file of fs.readdirSync(".github/workflows")) {
+              if (!file.endsWith(".yml") && !file.endsWith(".yaml")) continue;
+              yaml.load(fs.readFileSync(".github/workflows/" + file, "utf8"));
+            }
+            JSON.parse(fs.readFileSync("actions/claude-reviewer/package.json", "utf8"));
+            JSON.parse(fs.readFileSync("actions/claude-reviewer/package-lock.json", "utf8"));
+          '
+
+  sniff-tests:
+    name: PHPCS Sniff Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer
+
+      - name: Install analysis tools
+        run: |
+          composer global config audit.block-insecure false
+          composer global config allow-plugins.dealerdirect/phpcodesniffer-composer-installer true
+          composer global config allow-plugins.phpstan/extension-installer true
+          composer global require --no-interaction --no-progress \
+            "squizlabs/php_codesniffer:^3.13.6" \
+            "magento/magento-coding-standard:^42" \
+            "phpstan/phpstan:^2.4" \
+            "phpmd/phpmd:^3.0" \
+            "bitexpert/phpstan-magento:^0.45"
+          echo "$(composer global config home)/vendor/bin" >> "$GITHUB_PATH"
+
+      - name: Run sniff tests and static-analysis smoke
+        env:
+          RUN_TOOL_SMOKE: '1'
+        run: bash phpcs/tests/run-sniff-tests.sh
+
+      - name: Test Laravel PHPStan helper and safe path lists
+        run: bash scripts/test-prepare-laravel-phpstan.sh

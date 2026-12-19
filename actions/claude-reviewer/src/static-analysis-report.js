@@ -25,6 +25,8 @@ function normalizePath(filePath) {
 
 function decodeXml(text) {
   return text
+    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
@@ -72,11 +74,57 @@ function parsePhpcs(reportPath) {
   return findings;
 }
 
+function phpstanConfigFinding(message) {
+  return {
+    tool: 'PHPStan',
+    path: 'phpstan.neon',
+    line: 1,
+    message,
+    rule: 'PHPStan configuration',
+    level: 'error',
+    configError: true,
+  };
+}
+
 function parsePhpstan(reportPath) {
-  const report = readJson(reportPath);
-  if (!report || !report.files) return [];
+  if (!fs.existsSync(reportPath)) return [];
+
+  const raw = fs.readFileSync(reportPath, 'utf8').trim();
+  if (!raw) return [];
+
+  let report;
+  try {
+    report = JSON.parse(raw);
+  } catch (error) {
+    return [phpstanConfigFinding(`PHPStan did not return JSON: ${raw.slice(0, 500)}`)];
+  }
+
+  if (!report || typeof report !== 'object') {
+    return [phpstanConfigFinding('PHPStan returned an unexpected report.')];
+  }
 
   const findings = [];
+  const topLevelErrors = [];
+  if (Array.isArray(report.errors)) {
+    topLevelErrors.push(...report.errors);
+  }
+  if (Array.isArray(report.raw)) {
+    topLevelErrors.push(...report.raw);
+  }
+  for (const error of topLevelErrors) {
+    const message = typeof error === 'string' ? error : (error && error.message) || JSON.stringify(error);
+    if (message) {
+      findings.push(phpstanConfigFinding(message));
+    }
+  }
+
+  if (!report.files || typeof report.files !== 'object' || Array.isArray(report.files)) {
+    if (findings.length === 0) {
+      findings.push(phpstanConfigFinding('PHPStan report did not contain file results.'));
+    }
+    return findings;
+  }
+
   for (const [filePath, fileReport] of Object.entries(report.files)) {
     const relativePath = normalizePath(filePath);
     for (const message of fileReport.messages || []) {
@@ -130,6 +178,76 @@ function parsePhpmd(reportPath) {
   return findings;
 }
 
+function parseComposerAudit(reportPath) {
+  const empty = { findings: [], abandoned: [], unavailable: false, reason: '' };
+  if (!fs.existsSync(reportPath)) {
+    return empty;
+  }
+
+  const raw = fs.readFileSync(reportPath, 'utf8').trim();
+  if (!raw) {
+    return empty;
+  }
+
+  let report;
+  try {
+    report = JSON.parse(raw);
+  } catch (error) {
+    return {
+      findings: [],
+      abandoned: [],
+      unavailable: true,
+      reason: 'Composer audit output was not valid JSON.',
+    };
+  }
+
+  if (!report || report.unavailable) {
+    return {
+      findings: [],
+      abandoned: [],
+      unavailable: true,
+      reason: (report && report.reason) || 'Composer audit was unavailable.',
+    };
+  }
+
+  const findings = [];
+  const advisories = report.advisories && typeof report.advisories === 'object' ? report.advisories : {};
+  for (const [packageName, entries] of Object.entries(advisories)) {
+    const list = Array.isArray(entries) ? entries : [];
+    for (const advisory of list) {
+      const title = advisory.title || 'Security advisory';
+      const cve = advisory.cve ? ` ${advisory.cve}` : '';
+      const severity = advisory.severity ? ` [${advisory.severity}]` : '';
+      const link = advisory.link ? ` ${advisory.link}` : '';
+      findings.push({
+        tool: 'Composer Audit',
+        path: 'composer.lock',
+        line: 1,
+        message: `${packageName}: ${title}${cve}${severity}.${link}`.replace(/\.\s*$/, '.'),
+        rule: advisory.advisoryId || advisory.cve || 'Security advisory',
+        level: 'error',
+      });
+    }
+  }
+
+  const abandoned = [];
+  if (Array.isArray(report.abandoned)) {
+    for (const entry of report.abandoned) {
+      if (typeof entry === 'string') {
+        abandoned.push(entry);
+      } else if (entry && entry.package) {
+        abandoned.push(entry.replacement ? `${entry.package} (use ${entry.replacement})` : entry.package);
+      }
+    }
+  } else if (report.abandoned && typeof report.abandoned === 'object') {
+    for (const [packageName, replacement] of Object.entries(report.abandoned)) {
+      abandoned.push(replacement ? `${packageName} (use ${replacement})` : packageName);
+    }
+  }
+
+  return { findings, abandoned, unavailable: false, reason: '' };
+}
+
 function dedupeFindings(findings) {
   const seen = new Set();
   return findings.filter((finding) => {
@@ -154,7 +272,7 @@ function countByTool(findings) {
   }, {});
 }
 
-function buildSummary(findings, depsInstallOutcome) {
+function buildSummary(findings, depsInstallOutcome, audit = {}) {
   const toolCounts = countByTool(findings);
   const total = findings.length;
   const marker = '<!-- zynqa-static-analysis-summary -->';
@@ -166,6 +284,17 @@ function buildSummary(findings, depsInstallOutcome) {
       'Check the workflow logs for details. This commonly happens when a `require-dev` package ' +
       'includes a Composer plugin that is not in `config.allow-plugins`.\n';
     return body;
+  }
+
+  if (audit.unavailable) {
+    body += `:warning: Composer audit did not run: ${audit.reason || 'the advisory service was unavailable'}. ` +
+      'This does not fail the check.\n\n';
+  }
+
+  if (Array.isArray(audit.abandoned) && audit.abandoned.length > 0) {
+    body += 'Abandoned Composer packages (reported, not blocking):\n';
+    body += audit.abandoned.map((entry) => `- ${entry}`).join('\n');
+    body += '\n\n';
   }
 
   if (total === 0) {
@@ -422,28 +551,95 @@ function setOutput(name, value) {
   fs.appendFileSync(outputPath, `${name}=${value}\n`);
 }
 
+function reportHasContent(filePath) {
+  if (!fs.existsSync(filePath)) return false;
+  return fs.readFileSync(filePath, 'utf8').trim().length > 0;
+}
+
+function assembleStaticAnalysisReport(reportsDir, changedLinesByPath) {
+  const audit = parseComposerAudit(path.join(reportsDir, 'composer-audit.json'));
+  const phpstanFindings = parsePhpstan(path.join(reportsDir, 'phpstan-report.json'));
+  const phpcsFindings = parsePhpcs(path.join(reportsDir, 'phpcs-report.json'));
+  const phpmdFindings = parsePhpmd(path.join(reportsDir, 'phpmd-report.xml'));
+  const phpstanConfigErrors = phpstanFindings.filter((finding) => finding.configError);
+  const findings = [
+    ...filterFindingsToChangedLines(dedupeFindings([
+      ...phpcsFindings,
+      ...phpstanFindings.filter((finding) => !finding.configError),
+      ...phpmdFindings,
+    ]).filter((finding) => finding.path && finding.line), changedLinesByPath),
+    // Config errors and lockfile advisories are not tied to a changed PHP line.
+    ...phpstanConfigErrors,
+    ...audit.findings,
+  ];
+
+  return {
+    audit,
+    findings,
+    phpcsFindings,
+    phpstanFindings,
+    phpmdFindings,
+    outputs: {
+      total_findings: String(findings.length),
+      has_findings: findings.length > 0 ? 'true' : 'false',
+      phpcs_findings: String(findings.filter((finding) => finding.tool === 'PHPCS').length),
+      phpstan_findings: String(findings.filter((finding) => finding.tool === 'PHPStan').length),
+      phpmd_findings: String(findings.filter((finding) => finding.tool === 'PHPMD').length),
+      phpcs_parsed_findings: String(phpcsFindings.length),
+      phpstan_parsed_findings: String(phpstanFindings.length),
+      phpmd_parsed_findings: String(phpmdFindings.length),
+    },
+  };
+}
+
+function toolExitFailsBackstop({ exitCode, parsedFindings, reportPresent }) {
+  if (exitCode === undefined || exitCode === null || exitCode === '') {
+    return false;
+  }
+  if (String(exitCode) === '0') {
+    return false;
+  }
+  if (!reportPresent) {
+    return true;
+  }
+  return Number(parsedFindings || 0) === 0;
+}
+
 async function main() {
   const reportsDir = process.env.STATIC_REPORTS_DIR || process.cwd();
   const depsInstallOutcome = process.env.DEPS_INSTALL_OUTCOME || '';
   const changedLinesByPath = await fetchChangedLinesByPath();
-  const findings = filterFindingsToChangedLines(dedupeFindings([
-    ...parsePhpcs(path.join(reportsDir, 'phpcs-report.json')),
-    ...parsePhpstan(path.join(reportsDir, 'phpstan-report.json')),
-    ...parsePhpmd(path.join(reportsDir, 'phpmd-report.xml')),
-  ]).filter((finding) => finding.path && finding.line), changedLinesByPath);
+  const assembled = assembleStaticAnalysisReport(reportsDir, changedLinesByPath);
+  const { findings, audit, outputs } = assembled;
 
   findings.forEach(emitAnnotation);
   const inlineCommentsPosted = await postInlineComments(findings);
 
-  const summary = buildSummary(findings, depsInstallOutcome);
+  const summary = buildSummary(findings, depsInstallOutcome, audit);
   await upsertSummaryComment(summary);
 
-  setOutput('total_findings', findings.length);
-  setOutput('has_findings', findings.length > 0 ? 'true' : 'false');
+  for (const [name, value] of Object.entries(outputs)) {
+    setOutput(name, value);
+  }
   setOutput('inline_comments_posted', inlineCommentsPosted);
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  decodeXml,
+  parsePhpcs,
+  parsePhpstan,
+  parsePhpmd,
+  parseComposerAudit,
+  buildSummary,
+  assembleStaticAnalysisReport,
+  toolExitFailsBackstop,
+  reportHasContent,
+  filterFindingsToChangedLines,
+};

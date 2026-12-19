@@ -17,6 +17,8 @@
         <element key="$_GET" value="Use the Request object instead of reading from $_GET directly."/>
         <element key="$_POST" value="Use the Request object instead of reading from $_POST directly."/>
         <element key="$_REQUEST" value="Use the Request object instead of reading from $_REQUEST directly."/>
+        <element key="$_COOKIE" value="Use the Request cookie() method or Cookie facade instead of reading from $_COOKIE directly."/>
+        <element key="$_FILES" value="Use the Request file() method instead of reading from $_FILES directly."/>
         <element key="$_SERVER" value="Use the Request object or config() instead of reading from $_SERVER directly."/>
         <element key="$_SESSION" value="Use the session() helper or Session facade instead of accessing $_SESSION directly."/>
         <element key="$GLOBALS" value="Avoid accessing $GLOBALS directly."/>

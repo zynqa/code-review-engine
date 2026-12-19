@@ -44,12 +44,19 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
+      - name: Checkout review engine
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .code-review-engine
+
       - name: Run Claude Reviewer
-        uses: zynqa/code-review-engine/actions/claude-reviewer@main
+        uses: ./.code-review-engine/actions/claude-reviewer
         with:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           jira-token: ${{ secrets.JIRA_TOKEN }}

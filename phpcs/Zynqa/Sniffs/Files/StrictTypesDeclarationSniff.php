@@ -6,6 +6,9 @@ namespace Zynqa\Sniffs\Files;
 
 use PHP_CodeSniffer\Files\File;
 use PHP_CodeSniffer\Sniffs\Sniff;
+use Zynqa\Util\FilePath;
+
+require_once __DIR__ . '/../../Util/FilePath.php';
 
 class StrictTypesDeclarationSniff implements Sniff
 {
@@ -16,12 +19,8 @@ class StrictTypesDeclarationSniff implements Sniff
 
     public function process(File $phpcsFile, $stackPtr)
     {
-        $fileName = str_replace('\\', '/', $phpcsFile->getFilename());
-        if (substr($fileName, -4) !== '.php') {
-            return;
-        }
-
-        if ($this->shouldSkipFile($fileName)) {
+        $fileName = FilePath::normalize($phpcsFile->getFilename());
+        if (!str_ends_with($fileName, '.php') || $this->shouldSkipFile($fileName)) {
             return;
         }
 
@@ -69,10 +68,16 @@ class StrictTypesDeclarationSniff implements Sniff
 
     private function shouldSkipFile(string $fileName): bool
     {
-        if (substr($fileName, -19) === '/app/etc/config.php') {
+        if (FilePath::isBladeTemplate($fileName)) {
             return true;
         }
 
-        return substr($fileName, -17) === '/registration.php';
+        foreach (['/app/etc/config.php', '/app/etc/env.php', '/registration.php'] as $suffix) {
+            if (FilePath::endsWith($fileName, $suffix)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

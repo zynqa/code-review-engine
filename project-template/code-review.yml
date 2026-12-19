@@ -11,7 +11,7 @@ jobs:
     uses: zynqa/code-review-engine/.github/workflows/review.yml@main
     with:
       stack: "magento"               # magento or laravel — selects PHPCS standard, formatter, and AI persona
-      php-version: "8.2"             # PHP used for static analysis and tests
+      php-version: "8.2"             # Analysis runtime. Magento 2.4.8 may use 8.3 or 8.4; 2.4.9 needs 8.3+
       magento-version: "2.4.7"       # Update to match this project (ignored when stack is not magento)
       strict-mode: false             # Set true for production-critical repos
       jira-project-key: "PROJ"       # Update to this project's Jira key
