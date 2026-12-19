@@ -8,6 +8,8 @@ const {
   toolExitFailsBackstop,
   reportHasContent,
   buildSummary,
+  collectToolCrashes,
+  parsePhpstan,
 } = require('./static-analysis-report');
 
 function reviewWorkflow() {
@@ -35,26 +37,136 @@ test('standalone Magento modules collect runtime PHP files for PHPMD', () => {
     workflow,
     /PHPStan runs only when COMPOSER_AUTH is configured and project dependency bootstrap creates vendor\/autoload\.php/
   );
+  assert.match(
+    workflow,
+    /Skipping PHPStan for this standalone Magento module repository because it has no phpstan\.neon/
+  );
+  assert.match(workflow, /PHPCS and PHPMD still run/);
+  assert.match(workflow, /enable-standalone-phpstan: true/);
   assert.doesNotMatch(workflow, /PHPStan and PHPMD are skipped/);
 });
 
-test('standalone Magento modules bootstrap dependencies only when COMPOSER_AUTH is set', () => {
+test('standalone Magento modules bootstrap dependencies only when opted in and COMPOSER_AUTH is set', () => {
   const workflow = reviewWorkflow();
   const install = stepBlock(workflow, 'Install project dependencies for static analysis');
   const phpstan = stepBlock(workflow, 'PHPStan');
   const phpmd = stepBlock(workflow, 'PHP Mess Detector');
+  const phpcs = stepBlock(workflow, 'PHP_CodeSniffer');
+  const audit = stepBlock(workflow, 'Composer audit');
 
   assert.match(workflow, /COMPOSER_AUTH_CONFIGURED: \$\{\{ secrets\.COMPOSER_AUTH != '' && 'true' \|\| 'false' \}\}/);
   assert.match(install, /is_standalone_module_repo != 'true'/);
+  assert.match(install, /standalone_phpstan_opt_in == 'true'/);
   assert.match(install, /env\.COMPOSER_AUTH_CONFIGURED == 'true'/);
   assert.doesNotMatch(install, /if:.*secrets\./);
   assert.match(install, /hashFiles\('composer\.json'\) != ''/);
   assert.match(install, /continue-on-error: true/);
   assert.match(phpstan, /php_count != '0'/);
+  assert.match(phpstan, /standalone_phpstan_opt_in == 'true'/);
   assert.match(phpstan, /autoload_present == 'true'/);
   assert.match(phpstan, /install-deps\.outcome == 'success'/);
   assert.match(phpmd, /php_count != '0'/);
   assert.doesNotMatch(phpmd, /is_standalone_module_repo/);
+  assert.doesNotMatch(phpmd, /standalone_phpstan_opt_in/);
+  assert.doesNotMatch(phpcs, /standalone_phpstan_opt_in/);
+  assert.doesNotMatch(audit, /standalone_phpstan_opt_in/);
+});
+
+test('enable-standalone-phpstan is an optional workflow_call input defaulting to false', () => {
+  const workflow = reviewWorkflow();
+  assert.match(
+    workflow,
+    /enable-standalone-phpstan:\n\s+description: 'Run Composer bootstrap and PHPStan on standalone Magento module repos even without a repo phpstan\.neon config\.'\n\s+required: false\n\s+default: false\n\s+type: boolean/
+  );
+});
+
+test('Collect changed files detects phpstan config and standalone PHPStan opt-in', () => {
+  const collect = stepBlock(reviewWorkflow(), 'Collect changed files');
+  assert.match(collect, /ENABLE_STANDALONE_PHPSTAN: \$\{\{ inputs\.enable-standalone-phpstan \}\}/);
+  assert.match(collect, /\['phpstan\.neon', 'phpstan\.neon\.dist', 'phpstan\.dist\.neon'\]/);
+  assert.match(collect, /phpstanConfigFiles\.some\(\(name\) => fs\.existsSync\(name\)\)/);
+  assert.match(
+    collect,
+    /const standalonePhpstanOptIn = isStandaloneModuleRepo && \(hasPhpstanConfig \|\| enableStandalonePhpstan\);/
+  );
+  assert.match(collect, /core\.setOutput\('has_phpstan_config'/);
+  assert.match(collect, /core\.setOutput\('standalone_phpstan_opt_in'/);
+});
+
+test('standalone Magento module without phpstan.neon and enable-standalone-phpstan false skips install-deps and PHPStan', () => {
+  const workflow = reviewWorkflow();
+  const install = stepBlock(workflow, 'Install project dependencies for static analysis');
+  const phpstan = stepBlock(workflow, 'PHPStan');
+  const phpcs = stepBlock(workflow, 'PHP_CodeSniffer');
+  const phpmd = stepBlock(workflow, 'PHP Mess Detector');
+  const report = stepBlock(workflow, 'Publish static-analysis findings');
+  const fail = stepBlock(workflow, 'Fail on static-analysis findings');
+
+  // Standalone bootstrap requires the opt-in output. Default false plus no config
+  // leaves standalone_phpstan_opt_in false, so both steps skip.
+  assert.match(
+    install,
+    /is_standalone_module_repo != 'true' \|\| \(steps\.changed-files\.outputs\.standalone_phpstan_opt_in == 'true' && env\.COMPOSER_AUTH_CONFIGURED == 'true'/
+  );
+  assert.match(
+    phpstan,
+    /is_standalone_module_repo == 'true' && steps\.changed-files\.outputs\.standalone_phpstan_opt_in == 'true' && steps\.install-deps\.outcome == 'success'/
+  );
+  assert.match(phpcs, /if: steps\.changed-files\.outputs\.phpcs_count != '0'/);
+  assert.match(phpmd, /if: inputs\.stack != 'laravel' && steps\.changed-files\.outputs\.php_count != '0'/);
+  assert.match(report, /STANDALONE_PHPSTAN_OPT_IN: \$\{\{ steps\.changed-files\.outputs\.standalone_phpstan_opt_in \}\}/);
+  assert.match(report, /DEPS_INSTALL_OUTCOME: \$\{\{ steps\.install-deps\.outcome \}\}/);
+  assert.match(
+    fail,
+    /steps\.install-deps\.outcome \}\}" = "failure" \] && \[ "\$\{\{ steps\.changed-files\.outputs\.is_standalone_module_repo \}\}" != "true"/
+  );
+});
+
+test('standalone Magento module with phpstan.neon or a dist variant opts into install-deps and PHPStan', () => {
+  const collect = stepBlock(reviewWorkflow(), 'Collect changed files');
+  const install = stepBlock(reviewWorkflow(), 'Install project dependencies for static analysis');
+  const phpstan = stepBlock(reviewWorkflow(), 'PHPStan');
+
+  assert.match(collect, /'phpstan\.neon'/);
+  assert.match(collect, /'phpstan\.neon\.dist'/);
+  assert.match(collect, /'phpstan\.dist\.neon'/);
+  assert.match(collect, /hasPhpstanConfig \|\| enableStandalonePhpstan/);
+  assert.match(install, /standalone_phpstan_opt_in == 'true' && env\.COMPOSER_AUTH_CONFIGURED == 'true'/);
+  assert.match(phpstan, /standalone_phpstan_opt_in == 'true' && steps\.install-deps\.outcome == 'success'/);
+});
+
+test('standalone Magento module with enable-standalone-phpstan true opts into install-deps and PHPStan', () => {
+  const collect = stepBlock(reviewWorkflow(), 'Collect changed files');
+  const install = stepBlock(reviewWorkflow(), 'Install project dependencies for static analysis');
+  const phpstan = stepBlock(reviewWorkflow(), 'PHPStan');
+
+  assert.match(collect, /ENABLE_STANDALONE_PHPSTAN/);
+  assert.match(collect, /enableStandalonePhpstan/);
+  assert.match(install, /standalone_phpstan_opt_in == 'true'/);
+  assert.match(install, /env\.COMPOSER_AUTH_CONFIGURED == 'true'/);
+  assert.match(phpstan, /standalone_phpstan_opt_in == 'true'/);
+});
+
+test('non-standalone Magento and Laravel apps keep the existing dependency bootstrap and PHPStan conditions', () => {
+  const workflow = reviewWorkflow();
+  const install = stepBlock(workflow, 'Install project dependencies for static analysis');
+  const phpstan = stepBlock(workflow, 'PHPStan');
+  const vendorCache = stepBlock(workflow, 'Cache project vendor (static analysis)');
+
+  assert.match(
+    install,
+    /if: steps\.changed-files\.outputs\.php_count != '0' && \(steps\.changed-files\.outputs\.is_standalone_module_repo != 'true' \|\|/
+  );
+  assert.match(
+    phpstan,
+    /is_standalone_module_repo != 'true' && steps\.install-deps\.outcome != 'failure'/
+  );
+  assert.match(
+    vendorCache,
+    /is_standalone_module_repo != 'true' && hashFiles\('composer\.lock'\) != ''/
+  );
+  assert.doesNotMatch(install, /inputs\.enable-standalone-phpstan/);
+  assert.doesNotMatch(phpstan, /inputs\.enable-standalone-phpstan/);
 });
 
 test('standalone-composer-repositories defaults to Magento and Zynqa and wires composer config --global', () => {
@@ -129,6 +241,7 @@ test('review.yml never references secrets in any if expression', () => {
 test('standalone PHPStan skip summary explains a missing COMPOSER_AUTH secret', () => {
   const summary = buildSummary([], 'skipped', {}, {
     isStandaloneModuleRepo: 'true',
+    standalonePhpstanOptIn: 'true',
     composerAuthConfigured: 'false',
     phpstanOutcome: 'skipped',
   });
@@ -139,9 +252,71 @@ test('standalone PHPStan skip summary explains a missing COMPOSER_AUTH secret', 
   assert.doesNotMatch(summary, /allow-plugins/);
 });
 
+test('standalone module without phpstan opt-in skips PHPStan without reporting an install failure', () => {
+  const summary = buildSummary([], 'skipped', {}, {
+    isStandaloneModuleRepo: 'true',
+    standalonePhpstanOptIn: 'false',
+    composerAuthConfigured: 'true',
+    phpstanOutcome: 'skipped',
+  });
+
+  assert.match(summary, /PHPStan was skipped/);
+  assert.match(summary, /phpstan\.neon/);
+  assert.match(summary, /enable-standalone-phpstan/);
+  assert.match(summary, /PHPCS and PHPMD still ran/);
+  assert.match(summary, /No static-analysis issues were found/);
+  assert.doesNotMatch(summary, /:warning:/);
+  assert.doesNotMatch(summary, /dependency bootstrap failed/);
+  assert.doesNotMatch(summary, /dependency install failed/);
+  assert.doesNotMatch(summary, /COMPOSER_AUTH/);
+});
+
+test('skipped standalone PHPStan with no phpstan.json does not crash the report parser', () => {
+  const reportsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'standalone-phpstan-skip-'));
+  fs.writeFileSync(
+    path.join(reportsDir, 'phpcs-report.json'),
+    JSON.stringify({ files: {} })
+  );
+  fs.writeFileSync(
+    path.join(reportsDir, 'phpmd-report.xml'),
+    '<?xml version="1.0" encoding="UTF-8" ?>\n<pmd version="3.0.0" tool="phpmd">\n</pmd>\n'
+  );
+
+  assert.deepEqual(parsePhpstan(path.join(reportsDir, 'phpstan-report.json')), []);
+  assert.deepEqual(parsePhpstan(path.join(reportsDir, 'phpstan.json')), []);
+
+  const assembled = assembleStaticAnalysisReport(
+    reportsDir,
+    new Map([['Model/Good.php', new Set([4])]])
+  );
+  assert.equal(assembled.outputs.has_findings, 'false');
+  assert.equal(assembled.outputs.phpstan_parsed_findings, '0');
+
+  const crashes = collectToolCrashes({
+    reportsDir,
+    exitCodes: { phpcs: '0', phpstan: '', phpmd: '0' },
+    parsedFindings: {
+      phpcs: assembled.outputs.phpcs_parsed_findings,
+      phpstan: assembled.outputs.phpstan_parsed_findings,
+      phpmd: assembled.outputs.phpmd_parsed_findings,
+    },
+    logs: {},
+  });
+  assert.equal(crashes.length, 0);
+  assert.equal(
+    toolExitFailsBackstop({
+      exitCode: '',
+      parsedFindings: assembled.outputs.phpstan_parsed_findings,
+      reportPresent: reportHasContent(path.join(reportsDir, 'phpstan-report.json')),
+    }),
+    false
+  );
+});
+
 test('standalone PHPStan skip summary includes the sanitized install error', () => {
   const summary = buildSummary([], 'failure', {}, {
     isStandaloneModuleRepo: 'true',
+    standalonePhpstanOptIn: 'true',
     composerAuthConfigured: 'true',
     phpstanOutcome: 'skipped',
     composerInstallLog: [
@@ -161,6 +336,7 @@ test('standalone PHPStan skip summary includes the sanitized install error', () 
 test('standalone PHPStan success summary does not claim PHPStan was skipped', () => {
   const summary = buildSummary([], 'success', {}, {
     isStandaloneModuleRepo: 'true',
+    standalonePhpstanOptIn: 'true',
     composerAuthConfigured: 'true',
     phpstanOutcome: 'success',
   });

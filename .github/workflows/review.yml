@@ -23,6 +23,11 @@ on:
         required: false
         default: 'https://repo.magento.com/,https://repo.zynqa.com/'
         type: string
+      enable-standalone-phpstan:
+        description: 'Run Composer bootstrap and PHPStan on standalone Magento module repos even without a repo phpstan.neon config.'
+        required: false
+        default: false
+        type: boolean
       strict-mode:
         description: 'Enable stricter review rules'
         required: false
@@ -244,6 +249,7 @@ jobs:
         uses: actions/github-script@v9
         env:
           REVIEW_STACK: ${{ inputs.stack }}
+          ENABLE_STANDALONE_PHPSTAN: ${{ inputs.enable-standalone-phpstan }}
         with:
           github-token: ${{ github.token }}
           script: |
@@ -271,6 +277,14 @@ jobs:
                 core.warning(`Could not parse composer.json to detect repository type: ${error.message}`);
               }
             }
+
+            const phpstanConfigFiles = ['phpstan.neon', 'phpstan.neon.dist', 'phpstan.dist.neon'];
+            const hasPhpstanConfig = phpstanConfigFiles.some((name) => fs.existsSync(name));
+            const enableStandalonePhpstan = String(process.env.ENABLE_STANDALONE_PHPSTAN || '').toLowerCase() === 'true';
+            // Standalone modules opt into Composer bootstrap + PHPStan by shipping a
+            // PHPStan config or by setting enable-standalone-phpstan. Non-standalone
+            // repositories keep the existing full bootstrap regardless of this flag.
+            const standalonePhpstanOptIn = isStandaloneModuleRepo && (hasPhpstanConfig || enableStandalonePhpstan);
 
             const eligibleStatuses = new Set(['added', 'modified', 'renamed', 'copied', 'changed']);
 
@@ -314,13 +328,19 @@ jobs:
             core.setOutput('phpcs_count', String(phpcsFiles.length));
             core.setOutput('php_count', String(phpFiles.length));
             core.setOutput('is_standalone_module_repo', isStandaloneModuleRepo ? 'true' : 'false');
+            core.setOutput('has_phpstan_config', hasPhpstanConfig ? 'true' : 'false');
+            core.setOutput('standalone_phpstan_opt_in', standalonePhpstanOptIn ? 'true' : 'false');
             core.setOutput('composer_lock_changed', composerLockChanged ? 'true' : 'false');
 
             console.log(`PHPCS targets: ${phpcsFiles.length}`);
             console.log(`PHPMD targets: ${phpFiles.length}`);
             console.log(`PHPStan targets: ${phpFiles.length}`);
             if (isStandaloneModuleRepo) {
-              console.log('Detected standalone Magento module repository. PHPCS and PHPMD run on changed files. PHPStan runs only when COMPOSER_AUTH is configured and project dependency bootstrap creates vendor/autoload.php.');
+              if (standalonePhpstanOptIn) {
+                console.log('Detected standalone Magento module repository opted into PHPStan. PHPCS and PHPMD run on changed files. PHPStan runs only when COMPOSER_AUTH is configured and project dependency bootstrap creates vendor/autoload.php.');
+              } else {
+                console.log('Skipping PHPStan for this standalone Magento module repository because it has no phpstan.neon, phpstan.neon.dist, or phpstan.dist.neon config and enable-standalone-phpstan is false. PHPCS and PHPMD still run. To enable PHPStan, add phpstan.neon with full dependencies in composer.json, or set enable-standalone-phpstan: true.');
+              }
             }
 
       - name: Checkout review engine
@@ -430,7 +450,7 @@ jobs:
 
       - name: Install project dependencies for static analysis
         id: install-deps
-        if: steps.changed-files.outputs.php_count != '0' && (steps.changed-files.outputs.is_standalone_module_repo != 'true' || (env.COMPOSER_AUTH_CONFIGURED == 'true' && hashFiles('composer.json') != ''))
+        if: steps.changed-files.outputs.php_count != '0' && (steps.changed-files.outputs.is_standalone_module_repo != 'true' || (steps.changed-files.outputs.standalone_phpstan_opt_in == 'true' && env.COMPOSER_AUTH_CONFIGURED == 'true' && hashFiles('composer.json') != ''))
         continue-on-error: true
         env:
           COMPOSER_AUTH: ${{ secrets.COMPOSER_AUTH }}
@@ -627,7 +647,7 @@ jobs:
 
       - name: PHPStan
         id: phpstan
-        if: steps.changed-files.outputs.php_count != '0' && ((steps.changed-files.outputs.is_standalone_module_repo != 'true' && steps.install-deps.outcome != 'failure') || (steps.changed-files.outputs.is_standalone_module_repo == 'true' && steps.install-deps.outcome == 'success' && steps.install-deps.outputs.autoload_present == 'true'))
+        if: steps.changed-files.outputs.php_count != '0' && ((steps.changed-files.outputs.is_standalone_module_repo != 'true' && steps.install-deps.outcome != 'failure') || (steps.changed-files.outputs.is_standalone_module_repo == 'true' && steps.changed-files.outputs.standalone_phpstan_opt_in == 'true' && steps.install-deps.outcome == 'success' && steps.install-deps.outputs.autoload_present == 'true'))
         run: |
           set +e
           GLOBAL_COMPOSER_HOME="$(composer global config home)"
@@ -980,6 +1000,7 @@ jobs:
           DEPS_INSTALL_OUTCOME: ${{ steps.install-deps.outcome }}
           COMPOSER_INSTALL_LOG: ${{ runner.temp }}/composer-install.log
           IS_STANDALONE_MODULE_REPO: ${{ steps.changed-files.outputs.is_standalone_module_repo }}
+          STANDALONE_PHPSTAN_OPT_IN: ${{ steps.changed-files.outputs.standalone_phpstan_opt_in }}
           COMPOSER_AUTH_CONFIGURED: ${{ env.COMPOSER_AUTH_CONFIGURED }}
           PHPSTAN_STEP_OUTCOME: ${{ steps.phpstan.outcome }}
           PHPCS_EXIT_CODE: ${{ steps.phpcs.outputs.exit_code }}
