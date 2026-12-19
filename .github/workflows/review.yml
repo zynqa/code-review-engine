@@ -725,12 +725,14 @@ jobs:
               exit 1
             fi
 
-            # A crash can still write JSON or text. If the tool failed and the report
-            # recorded no findings for it, the analysis did not complete.
-            findings_for_tool="${{ steps.static-report.outputs.phpstan_findings }}"
+            # A crash can still write JSON or text. If the tool failed and the parser
+            # extracted no findings from its report, the analysis did not complete.
+            # Parsed counts are taken before changed-line filtering, so pre-existing
+            # issues on unchanged lines or untouched files do not trip this backstop.
+            findings_for_tool="${{ steps.static-report.outputs.phpstan_parsed_findings }}"
             case "$tool" in
-              phpcs) findings_for_tool="${{ steps.static-report.outputs.phpcs_findings }}" ;;
-              phpmd) findings_for_tool="${{ steps.static-report.outputs.phpmd_findings }}" ;;
+              phpcs) findings_for_tool="${{ steps.static-report.outputs.phpcs_parsed_findings }}" ;;
+              phpmd) findings_for_tool="${{ steps.static-report.outputs.phpmd_parsed_findings }}" ;;
             esac
             if [ -n "$code" ] && [ "$code" != "0" ] && [ "${findings_for_tool:-0}" = "0" ]; then
               echo "Static analysis tool $tool exited with code $code and the report contained no findings."

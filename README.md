@@ -40,7 +40,7 @@ This check is usually enabled for Magento application repos and disabled for sta
 
 ### Static analysis
 
-Runs only against files changed in the PR, not the whole repository. Changed paths are written as NUL-separated lists and passed as separate arguments, so spaces and shell metacharacters in filenames cannot change the command.
+Runs only against files changed in the PR, not the whole repository. Findings on unchanged lines, and PHPStan findings in untouched files that a project config still scans, are ignored. A PHPCS, PHPStan, or PHPMD run that exits non-zero with no parsed findings still fails the check, because that usually means the tool crashed. Changed paths are written as NUL-separated lists and passed as separate arguments, so spaces and shell metacharacters in filenames cannot change the command.
 
 Composer downloads are cached with `actions/cache` using the OS, PHP version, stack, and `composer.lock` hash. A missing lockfile still restores the nearest cache for that OS and PHP version.
 

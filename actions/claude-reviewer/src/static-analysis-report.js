@@ -551,10 +551,12 @@ function setOutput(name, value) {
   fs.appendFileSync(outputPath, `${name}=${value}\n`);
 }
 
-async function main() {
-  const reportsDir = process.env.STATIC_REPORTS_DIR || process.cwd();
-  const depsInstallOutcome = process.env.DEPS_INSTALL_OUTCOME || '';
-  const changedLinesByPath = await fetchChangedLinesByPath();
+function reportHasContent(filePath) {
+  if (!fs.existsSync(filePath)) return false;
+  return fs.readFileSync(filePath, 'utf8').trim().length > 0;
+}
+
+function assembleStaticAnalysisReport(reportsDir, changedLinesByPath) {
   const audit = parseComposerAudit(path.join(reportsDir, 'composer-audit.json'));
   const phpstanFindings = parsePhpstan(path.join(reportsDir, 'phpstan-report.json'));
   const phpcsFindings = parsePhpcs(path.join(reportsDir, 'phpcs-report.json'));
@@ -571,17 +573,54 @@ async function main() {
     ...audit.findings,
   ];
 
+  return {
+    audit,
+    findings,
+    phpcsFindings,
+    phpstanFindings,
+    phpmdFindings,
+    outputs: {
+      total_findings: String(findings.length),
+      has_findings: findings.length > 0 ? 'true' : 'false',
+      phpcs_findings: String(findings.filter((finding) => finding.tool === 'PHPCS').length),
+      phpstan_findings: String(findings.filter((finding) => finding.tool === 'PHPStan').length),
+      phpmd_findings: String(findings.filter((finding) => finding.tool === 'PHPMD').length),
+      phpcs_parsed_findings: String(phpcsFindings.length),
+      phpstan_parsed_findings: String(phpstanFindings.length),
+      phpmd_parsed_findings: String(phpmdFindings.length),
+    },
+  };
+}
+
+function toolExitFailsBackstop({ exitCode, parsedFindings, reportPresent }) {
+  if (exitCode === undefined || exitCode === null || exitCode === '') {
+    return false;
+  }
+  if (String(exitCode) === '0') {
+    return false;
+  }
+  if (!reportPresent) {
+    return true;
+  }
+  return Number(parsedFindings || 0) === 0;
+}
+
+async function main() {
+  const reportsDir = process.env.STATIC_REPORTS_DIR || process.cwd();
+  const depsInstallOutcome = process.env.DEPS_INSTALL_OUTCOME || '';
+  const changedLinesByPath = await fetchChangedLinesByPath();
+  const assembled = assembleStaticAnalysisReport(reportsDir, changedLinesByPath);
+  const { findings, audit, outputs } = assembled;
+
   findings.forEach(emitAnnotation);
   const inlineCommentsPosted = await postInlineComments(findings);
 
   const summary = buildSummary(findings, depsInstallOutcome, audit);
   await upsertSummaryComment(summary);
 
-  setOutput('total_findings', findings.length);
-  setOutput('has_findings', findings.length > 0 ? 'true' : 'false');
-  setOutput('phpcs_findings', String(findings.filter((finding) => finding.tool === 'PHPCS').length));
-  setOutput('phpstan_findings', String(findings.filter((finding) => finding.tool === 'PHPStan').length));
-  setOutput('phpmd_findings', String(findings.filter((finding) => finding.tool === 'PHPMD').length));
+  for (const [name, value] of Object.entries(outputs)) {
+    setOutput(name, value);
+  }
   setOutput('inline_comments_posted', inlineCommentsPosted);
 }
 
@@ -599,4 +638,8 @@ module.exports = {
   parsePhpmd,
   parseComposerAudit,
   buildSummary,
+  assembleStaticAnalysisReport,
+  toolExitFailsBackstop,
+  reportHasContent,
+  filterFindingsToChangedLines,
 };

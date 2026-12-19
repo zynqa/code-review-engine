@@ -18,6 +18,9 @@ test('review workflow checks out the engine at the called workflow commit', () =
   assert.match(workflow, /composer_lock_changed/);
   assert.match(workflow, /actions\/cache@v6/);
   assert.match(workflow, /\$\{GITHUB_WORKSPACE\}\/\$\{config\}/);
+  assert.match(workflow, /steps\.static-report\.outputs\.phpcs_parsed_findings/);
+  assert.match(workflow, /steps\.static-report\.outputs\.phpstan_parsed_findings/);
+  assert.match(workflow, /steps\.static-report\.outputs\.phpmd_parsed_findings/);
 });
 
 test('claude smoke workflow checks out the engine at the called workflow commit', () => {
