@@ -1272,6 +1272,7 @@ jobs:
           ENABLE_AUTO_APPROVAL: ${{ inputs.enable-auto-approval }}
           BLOCKING_LABELS: ${{ inputs.blocking-labels }}
           REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
+          AUTO_APPROVER_LOGIN: ${{ steps.app-token.outputs.app-slug }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |

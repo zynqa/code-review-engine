@@ -7,9 +7,12 @@ const path = require('node:path');
 
 const {
   DEFAULT_BLOCKING_LABELS,
+  AUTO_APPROVAL_BODY,
   parseBlockingLabels,
   evaluateAutoMergeGuard,
   isUpdateMergeCommit,
+  latestMeaningfulReviewStates,
+  hasCurrentHeadAutoApproval,
   runAutoMergeGate,
 } = require('./auto-merge-gate');
 
@@ -212,9 +215,17 @@ function createGithub(options = {}) {
           error.status = 422;
           throw error;
         },
-        listReviews: async () => {
-          calls.listReviews.push(true);
-          return { data: options.reviews || [] };
+        listReviews: async (args = {}) => {
+          calls.listReviews.push(args);
+          if (options.listReviews) {
+            return options.listReviews(args);
+          }
+
+          const all = options.reviews || [];
+          const perPage = Number(args.per_page) > 0 ? Number(args.per_page) : 30;
+          const page = Number(args.page) > 0 ? Number(args.page) : 1;
+          const start = (page - 1) * perPage;
+          return { data: all.slice(start, start + perPage) };
         },
       },
       git: {
@@ -245,6 +256,17 @@ function createGithub(options = {}) {
       };
     },
   };
+
+  if (options.paginate) {
+    github.paginate = async (method, params) => {
+      calls.listReviews.push({ paginate: true, params });
+      if (typeof options.paginate === 'function') {
+        return options.paginate(method, params);
+      }
+
+      return options.reviews || [];
+    };
+  }
 
   return { github, calls };
 }
@@ -302,6 +324,8 @@ async function runGate(options = {}) {
       REVIEWED_SHA: REVIEWED_SHA,
       BLOCKING_LABELS: '',
       SKIP_UPDATE_BRANCH_BASES: '',
+      AUTO_APPROVER_LOGIN: '',
+      GITHUB_APP_SLUG: '',
       ...(options.env || {}),
     }, () => runAutoMergeGate({
       github,
@@ -341,15 +365,151 @@ test('happy path approves and merges the reviewed SHA and does not delete the br
   assert.ok(logs.some((line) => line.includes('Pull request merged directly.')));
 });
 
+function botReview(login, state, overrides = {}) {
+  return {
+    user: { login },
+    state,
+    commit_id: REVIEWED_SHA,
+    body: state === 'APPROVED' ? AUTO_APPROVAL_BODY : '',
+    ...overrides,
+  };
+}
+
 test('does not approve again when github-actions already approved', async () => {
   const { calls } = await runGate({
     github: {
-      reviews: [{ user: { login: 'github-actions[bot]' }, state: 'APPROVED' }],
+      reviews: [botReview('github-actions[bot]', 'APPROVED')],
     },
   });
 
   assert.equal(calls.createReview.length, 0);
   assert.equal(calls.merge.length, 1);
+});
+
+test('does not approve again when zynqa-reviewer already approved the current head', async () => {
+  const { calls } = await runGate({
+    github: {
+      reviews: [botReview('zynqa-reviewer[bot]', 'APPROVED')],
+    },
+  });
+
+  assert.equal(calls.createReview.length, 0);
+  assert.equal(calls.merge.length, 1);
+});
+
+test('does not approve again after a follow-up COMMENTED review from zynqa-reviewer', async () => {
+  const { calls } = await runGate({
+    github: {
+      reviews: [
+        botReview('zynqa-reviewer[bot]', 'APPROVED'),
+        botReview('zynqa-reviewer[bot]', 'COMMENTED', { body: 'Checks are still green.' }),
+      ],
+    },
+  });
+
+  assert.equal(calls.createReview.length, 0);
+  assert.equal(calls.merge.length, 1);
+});
+
+test('approves again when a previous bot approval was dismissed', async () => {
+  const { calls } = await runGate({
+    github: {
+      reviews: [
+        botReview('zynqa-reviewer[bot]', 'APPROVED'),
+        botReview('zynqa-reviewer[bot]', 'DISMISSED'),
+      ],
+    },
+  });
+
+  assert.equal(calls.createReview.length, 1);
+  assert.equal(calls.createReview[0].event, 'APPROVE');
+  assert.equal(calls.createReview[0].commit_id, REVIEWED_SHA);
+  assert.equal(calls.merge.length, 1);
+});
+
+test('approves the new head SHA when the existing bot approval is for an older commit', async () => {
+  const { calls } = await runGate({
+    github: {
+      reviews: [botReview('zynqa-reviewer[bot]', 'APPROVED', { commit_id: 'oldsha999' })],
+    },
+  });
+
+  assert.equal(calls.createReview.length, 1);
+  assert.equal(calls.createReview[0].commit_id, REVIEWED_SHA);
+  assert.equal(calls.merge.length, 1);
+});
+
+test('finds an existing approval on a later review page and does not post a duplicate', async () => {
+  const reviews = [];
+  for (let index = 0; index < 100; index += 1) {
+    reviews.push({
+      user: { login: `reviewer-${index}` },
+      state: 'COMMENTED',
+      commit_id: REVIEWED_SHA,
+      body: `note ${index}`,
+    });
+  }
+  reviews.push(botReview('zynqa-reviewer[bot]', 'APPROVED'));
+
+  const { calls } = await runGate({
+    github: { reviews },
+  });
+
+  assert.ok(calls.listReviews.length >= 2);
+  assert.equal(calls.listReviews[0].per_page, 100);
+  assert.equal(calls.createReview.length, 0);
+  assert.equal(calls.merge.length, 1);
+});
+
+test('uses github.paginate when the Octokit client provides it', async () => {
+  const { calls } = await runGate({
+    github: {
+      paginate: true,
+      reviews: [botReview('zynqa-reviewer[bot]', 'APPROVED')],
+    },
+  });
+
+  assert.equal(calls.listReviews.length, 1);
+  assert.equal(calls.listReviews[0].paginate, true);
+  assert.equal(calls.listReviews[0].params.per_page, 100);
+  assert.equal(calls.createReview.length, 0);
+  assert.equal(calls.merge.length, 1);
+});
+
+test('matches a configured app slug when deciding whether the bot already approved', async () => {
+  const { calls } = await runGate({
+    env: { AUTO_APPROVER_LOGIN: 'custom-merge-app' },
+    github: {
+      reviews: [botReview('custom-merge-app[bot]', 'APPROVED', { body: 'ship it' })],
+    },
+  });
+
+  assert.equal(calls.createReview.length, 0);
+  assert.equal(calls.merge.length, 1);
+});
+
+test('latestMeaningfulReviewStates ignores COMMENTED and reviews for other commits', () => {
+  const latest = latestMeaningfulReviewStates([
+    botReview('alice', 'CHANGES_REQUESTED'),
+    botReview('alice', 'COMMENTED'),
+    botReview('zynqa-reviewer[bot]', 'APPROVED', { commit_id: 'oldsha999' }),
+    botReview('zynqa-reviewer[bot]', 'APPROVED'),
+    botReview('zynqa-reviewer[bot]', 'COMMENTED'),
+  ], REVIEWED_SHA);
+
+  assert.equal(latest.get('alice'), 'CHANGES_REQUESTED');
+  assert.equal(latest.get('zynqa-reviewer[bot]'), 'APPROVED');
+});
+
+test('hasCurrentHeadAutoApproval is false after dismissal or a stale commit', () => {
+  assert.equal(hasCurrentHeadAutoApproval([
+    botReview('zynqa-reviewer[bot]', 'APPROVED'),
+    botReview('zynqa-reviewer[bot]', 'DISMISSED'),
+  ], REVIEWED_SHA), false);
+
+  assert.equal(hasCurrentHeadAutoApproval([
+    botReview('github-actions[bot]', 'APPROVED', { commit_id: 'oldsha999' }),
+  ], REVIEWED_SHA), false);
 });
 
 test('merges without approving when auto-approval is disabled', async () => {
@@ -585,5 +745,7 @@ test('review workflow wires the live gate, draft skip, and blocking-labels input
   assert.match(gate, /runAutoMergeGate/);
   assert.match(gate, /REVIEWED_SHA:/);
   assert.match(gate, /BLOCKING_LABELS:/);
+  assert.match(gate, /AUTO_APPROVER_LOGIN:/);
+  assert.match(gate, /steps\.app-token\.outputs\.app-slug/);
   assert.doesNotMatch(gate, /deleteRef|delete-branch|git push origin --delete/);
 });
